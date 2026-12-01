@@ -1,6 +1,6 @@
 # pointseries
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24721719.svg)](https://doi.org/10.5281/zenodo.24721719)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24721718.svg)](https://doi.org/10.5281/zenodo.24721718)
 
 pointseries fetches time series for named points on the ground, cleans them,
 caches them and hands them to a model as a regular table at whatever
@@ -237,7 +237,7 @@ public under the MIT licence and archived on Zenodo.
 | Methods precise enough to repeat | `methods.md` describes each cleaning, filling and resampling step, then lists the steps applied to each column in order, with their parameters and the number of values each changed. Checks flag values and never delete them, and `series.csv` keeps the unfilled rows, so a reviewer can check every fill. |
 | Results someone else can reproduce | The exported folder is a data root. `PointSeries(folder, ...).rebuild(request)` with its `request.json` returns the same table, value for value, without the original store or the network. With `include_raw=True` the folder also holds every raw response the manifests cite, each checked against its SHA-256 before it is copied. |
 | The software and its versions | `environment.json` records the pointseries version and commit, Python, the platform and every installed package. Exporting the same hand-off twice gives identical files, apart from the export time that `environment.json` records. |
-| The software cited | Each release is archived on Zenodo with a DOI, [10.5281/zenodo.24721719](https://doi.org/10.5281/zenodo.24721719), and `CITATION.cff` gives the citation. |
+| The software cited | Each release is archived on Zenodo with its own DOI, and [10.5281/zenodo.24721718](https://doi.org/10.5281/zenodo.24721718) stands for all versions. `CITATION.cff` gives the citation. |
 
 For a paper:
 
@@ -260,10 +260,11 @@ ps.export(h, "paper_archive/", include_raw=True)
    statement, with that DOI. Cite pointseries, and every reference in
    `sources.md`.
 4. Use `methods.md` as the basis of the data part of your methods section.
-5. Cite pointseries by the DOI of the release you installed. The Zenodo
-   record at [doi.org/10.5281/zenodo.24721719](https://doi.org/10.5281/zenodo.24721719) lists every
-   release with its own DOI, and `environment.json` records which release
-   you used.
+5. Cite pointseries by the DOI of the release you installed, so readers
+   get the exact code: v0.1.0 is [10.5281/zenodo.24721719](https://doi.org/10.5281/zenodo.24721719).
+   [10.5281/zenodo.24721718](https://doi.org/10.5281/zenodo.24721718) stands for all versions and
+   always opens the latest; its Zenodo page lists every release with its
+   DOI. `environment.json` records which release you used.
 
 A reader repeats the result from the deposited folder:
 

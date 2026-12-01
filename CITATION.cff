@@ -9,7 +9,14 @@ authors:
     given-names: Robert D.
 version: 0.1.0
 license: MIT
-doi: 10.5281/zenodo.24721719
+doi: 10.5281/zenodo.24721718
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24721718
+    description: Zenodo DOI for all versions; always resolves to the latest release.
+  - type: doi
+    value: 10.5281/zenodo.24721719
+    description: Zenodo DOI for version 0.1.0.
 repository-code: "https://github.com/rdpoor/pointseries"
 abstract: >-
   A domain-free Python framework that fetches point time series from APIs and

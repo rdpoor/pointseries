@@ -32,13 +32,18 @@ def test_mit_licence_everywhere():
 
 
 def test_doi_in_citation_and_readme():
+    concept, v010 = "10.5281/zenodo.24721718", "10.5281/zenodo.24721719"
     cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
-    doi = cff["doi"]
-    assert doi == "10.5281/zenodo.24721719"
+    assert cff["doi"] == concept
+    ids = {i["value"]: i for i in cff["identifiers"]}
+    assert ids[concept]["type"] == ids[v010]["type"] == "doi"
+    assert "all versions" in ids[concept]["description"]
+    assert "0.1.0" in ids[v010]["description"]
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    badge = f"[![DOI](https://zenodo.org/badge/DOI/{doi}.svg)](https://doi.org/{doi})"
+    badge = f"[![DOI](https://zenodo.org/badge/DOI/{concept}.svg)](https://doi.org/{concept})"
     assert readme.splitlines()[2] == badge
-    assert readme.count(f"https://doi.org/{doi}") >= 2
+    assert readme.count(f"https://doi.org/{concept}") >= 2
+    assert f"https://doi.org/{v010}" in readme
 
 
 def test_author_name_everywhere():
