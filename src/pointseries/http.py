@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
+from typing import Self
 from urllib.parse import urlencode
 
 import httpx
@@ -201,7 +202,7 @@ class HttpClient:
         """Close the connection pool. Safe to call twice."""
         self._client.close()
 
-    def __enter__(self) -> HttpClient:
+    def __enter__(self) -> Self:
         """Return the client itself, for ``with HttpClient() as http:``."""
         return self
 

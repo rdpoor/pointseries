@@ -11,20 +11,37 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pointseries import FetchReport, Handoff, LicenceWarning, PointSeries, SiteRegistry, provenance_table
+from pointseries import (
+    FetchReport,
+    Handoff,
+    LicenceWarning,
+    PointSeries,
+    SiteRegistry,
+    provenance_table,
+)
 from pointseries.adapters import AdapterError
+from pointseries.adapters.files import FileAdapter
 from pointseries.adapters.open_meteo import OpenMeteoArchive
 from pointseries.cache import RawCache, request_key
 from pointseries.http import FetchError, HttpClient
+from pointseries.provenance import Licence
 from pointseries.ratelimit import WaitTooLong, Window
 from pointseries.sites import SiteError
-from pointseries.timeconv import TimeConventionError
+from pointseries.timeconv import Label, TimeConvention, TimeConventionError
 from pointseries.variables import Kind, Variable
 from tests.adapters.dummy import URL, DummyAdapter
-from pointseries.adapters.files import FileAdapter
-from pointseries.provenance import Licence
-from pointseries.timeconv import Label, TimeConvention
-from tests.helpers import BT, GELEPHU, NC_LICENCE, RAIN, THIMPHU, grid, qualities, times, ts, values
+from tests.helpers import (
+    BT,
+    GELEPHU,
+    NC_LICENCE,
+    RAIN,
+    THIMPHU,
+    grid,
+    qualities,
+    times,
+    ts,
+    values,
+)
 
 DAY = timedelta(days=1)
 H = timedelta(hours=1)
@@ -362,6 +379,10 @@ class TestFetch:
         with pytest.raises(ValueError):
             make().fetch("dummy", "gelephu", ["temp_2m"], "2024-01-02", "2024-01-02")
 
+    def test_no_variables(self, make):
+        with pytest.raises(ValueError):
+            make().fetch("dummy", "gelephu", [], "2024-01-01", "2024-01-02")
+
 
 @pytest.fixture
 def stocked(make, server):
@@ -431,6 +452,15 @@ class TestFrame:
         assert list(temp) == [20.0, 20.0]  # instantaneous: the value at midnight
         assert h.manifests[0].steps[-1].name == "resample"
         assert h.manifests[0].steps[-1].params == {"from": "PT1H", "to": "P1D", "kind": "mean", "utc_offset": "+00:00"}
+
+    def test_instantaneous_refined_to_the_end(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-02", interval=timedelta(minutes=30))
+        col = ("gelephu", "temp_2m", "dummy")
+        assert len(h.frame) == 48
+        # 23:00 is 23.0 and midnight is 20.0, so 23:30 interpolates to 21.5.
+        assert h.frame[col].iloc[-1] == pytest.approx(21.5)
+        assert h.quality[col].iloc[-1] == "ok"
+        assert h.manifests[0].steps[-1].params["kind"] == "instantaneous"
 
     def test_provenance_and_attributions(self, stocked):
         h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
@@ -571,7 +601,7 @@ class TestIntervals:
 
     def test_shared_variable_across_intervals(self, make, tmp_path):
         ps = make(RainyDummy(), daily_station(tmp_path))
-        assert ps.catalogue().get("precipitation") == RAIN
+        assert ps.catalogue.get("precipitation") == RAIN
 
     def test_climatology_reads_months_on_the_sources_clock(self, mixed):
         h = mixed.frame([RAIN_COL], "2024-01-01", "2024-01-04", utc_offset=BT, climatology=True)

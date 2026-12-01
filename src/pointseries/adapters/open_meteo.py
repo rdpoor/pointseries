@@ -25,14 +25,16 @@ reaching into the last 90 days are provisional.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from datetime import timedelta
 from types import MappingProxyType
 from typing import Any, ClassVar
 
+import numpy as np
 import pandas as pd
 
-from pointseries.adapters.base import Adapter, FetchRequest
+from pointseries.adapters.base import Adapter, AdapterError, FetchRequest
 from pointseries.http import HttpClient
 from pointseries.provenance import Licence
 from pointseries.ratelimit import RateLimiter, Window
@@ -54,6 +56,18 @@ API_NAMES: dict[str, str] = {
     "cloud_cover": "cloud_cover",
 }
 """Canonical variable name to Open-Meteo hourly variable name."""
+
+_API_UNITS: dict[str, str] = {"degC": "°C", "W/m2": "W/m²", "m/s": "m/s", "deg": "°", "mm": "mm", "%": "%"}
+"""Canonical unit to the unit string the API reports for it."""
+
+_DAY = pd.Timedelta(days=1)
+
+
+def _dates(request: FetchRequest) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """First date and ``end_date`` of the query: one day past the request's last day."""
+    first = request.start.normalize()
+    last_day = (request.end - pd.Timedelta(1, unit="us")).normalize()
+    return first, last_day + _DAY
 
 
 class OpenMeteoArchive(Adapter):
@@ -104,7 +118,9 @@ class OpenMeteoArchive(Adapter):
             pointseries.adapters.AdapterError: For a variable this adapter
                 does not produce.
         """
-        raise NotImplementedError
+        if self.variable(variable).kind is Kind.INSTANTANEOUS:
+            return self.time_convention
+        return TimeConvention(utc_offset=self.time_convention.utc_offset, label=Label.END)
 
     def plan(self, site: Site, variables: tuple[str, ...], start: pd.Timestamp, end: pd.Timestamp) -> list[FetchRequest]:
         """Split into requests of whole UTC days, at most ``max_span`` each.
@@ -117,7 +133,23 @@ class OpenMeteoArchive(Adapter):
         little outside ``[start, end)``; ``parse`` keeps every row inside
         its request, and the store keeps them all.
         """
-        raise NotImplementedError
+        names = tuple(sorted(set(variables)))
+        for name in names:
+            self.variable(name)
+        start, end = pd.Timestamp(start), pd.Timestamp(end)
+        first = start.normalize()
+        stop = end.normalize()
+        if stop < end:
+            stop += _DAY
+        requests = []
+        cursor = first
+        while cursor < stop:
+            nxt = min(cursor + self.max_span, stop) if self.max_span else stop
+            requests.append(FetchRequest(site, names, cursor, nxt))
+            cursor = nxt
+        if not requests:
+            raise ValueError(f"start {start} must be before end {end}")
+        return requests
 
     def cost(self, request: FetchRequest) -> float:
         """``max(1, variables / 10) * max(1, days / 14)``, per the module docstring.
@@ -128,7 +160,9 @@ class OpenMeteoArchive(Adapter):
         that is what the API counts, and it is one more than the days in
         the request.
         """
-        raise NotImplementedError
+        first, end_date = _dates(request)
+        days = (end_date - first).days + 1
+        return max(1.0, len(request.variables) / 10) * max(1.0, days / 14)
 
     def request_description(self, request: FetchRequest) -> dict[str, Any]:
         """The query sent to the API, as a dict.
@@ -142,14 +176,25 @@ class OpenMeteoArchive(Adapter):
         the end-labelled value for the request's final hour (which carries
         the next day's 00:00 label) arrives too.
         """
-        raise NotImplementedError
+        first, end_date = _dates(request)
+        return {
+            "url": ARCHIVE_URL,
+            "latitude": request.site.latitude,
+            "longitude": request.site.longitude,
+            "start_date": first.strftime("%Y-%m-%d"),
+            "end_date": end_date.strftime("%Y-%m-%d"),
+            "hourly": ",".join(API_NAMES[v] for v in request.variables),
+            "timezone": "GMT",
+            "wind_speed_unit": "ms",
+        }
 
     def fetch(self, request: FetchRequest, http: HttpClient, limiter: RateLimiter | None = None) -> bytes:
         """GET the archive endpoint with the parameters of ``request_description``.
 
         No credential: the free tier needs no key.
         """
-        raise NotImplementedError
+        query = {k: str(v) for k, v in self.request_description(request).items() if k != "url"}
+        return http.get(ARCHIVE_URL, params=query, limiter=limiter, policy=self.retry, cost=self.cost(request))
 
     def parse(self, raw: bytes, request: FetchRequest) -> pd.DataFrame:
         """Read the API's JSON into a canonical table.
@@ -166,4 +211,50 @@ class OpenMeteoArchive(Adapter):
                 other than the one asked for (``°C``, ``W/m²``, ``m/s``,
                 ``°``, ``mm``, ``%``).
         """
-        raise NotImplementedError
+        try:
+            doc = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AdapterError(f"{self.name}: response is not JSON: {raw[:80]!r}") from exc
+        if not isinstance(doc, dict):
+            raise AdapterError(f"{self.name}: response is not a JSON object")
+        if doc.get("error"):
+            raise AdapterError(f"{self.name}: the API refused the request: {doc.get('reason', 'no reason given')}")
+        hourly = doc.get("hourly")
+        if not isinstance(hourly, dict) or "time" not in hourly:
+            raise AdapterError(f"{self.name}: response has no hourly block")
+        units = doc.get("hourly_units") or {}
+        stamps = pd.DatetimeIndex(pd.to_datetime(hourly["time"]))
+        frames = []
+        for name in request.variables:
+            variable = self.variable(name)
+            api_name = API_NAMES[name]
+            if api_name not in hourly:
+                raise AdapterError(f"{self.name}: response lacks {api_name} (for {name})")
+            reported = units.get(api_name)
+            expected = _API_UNITS[variable.unit]
+            if reported is not None and reported != expected:
+                raise AdapterError(f"{self.name}: {api_name} came in {reported!r}, expected {expected!r}")
+            column = hourly[api_name]
+            if len(column) != len(stamps):
+                raise AdapterError(f"{self.name}: {api_name} has {len(column)} values for {len(stamps)} times")
+            values = np.array([np.nan if v is None else float(v) for v in column], dtype="float64")
+            times = self.convention_for(name).to_utc_start(stamps, self.interval)
+            keep = (times >= request.start) & (times < request.end)
+            values = values[keep]
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "time_utc": times[keep],
+                        "site": request.site.name,
+                        "variable": name,
+                        "value": values,
+                        "unit": variable.unit,
+                        "quality": np.where(np.isnan(values), "missing", "ok"),
+                        "dataset_id": self.name,
+                    }
+                )
+            )
+        out = pd.concat(frames, ignore_index=True)
+        for col in ("site", "variable", "unit", "quality", "dataset_id"):
+            out[col] = out[col].astype("str")
+        return out

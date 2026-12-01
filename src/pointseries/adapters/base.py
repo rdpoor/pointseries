@@ -22,6 +22,7 @@ Writing an adapter:
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -68,6 +69,20 @@ class FetchRequest:
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""
+        for name in ("start", "end"):
+            value = getattr(self, name)
+            stamp = pd.Timestamp(value)
+            if stamp.tz is None or str(stamp.tz) != "UTC":
+                raise ValueError(f"FetchRequest {name} {value} must be a timezone-aware UTC time")
+            object.__setattr__(self, name, stamp)
+        if not self.start < self.end:
+            raise ValueError(f"FetchRequest start {self.start} must be before end {self.end}")
+        variables = tuple(self.variables)
+        if not variables:
+            raise ValueError("FetchRequest needs at least one variable")
+        if list(variables) != sorted(set(variables)):
+            raise ValueError(f"FetchRequest variables must be sorted without repeats, got {variables}")
+        object.__setattr__(self, "variables", variables)
 
 
 class Adapter(ABC):
@@ -136,7 +151,11 @@ class Adapter(ABC):
             AdapterError: If the adapter does not produce it. The message
                 lists the variables it does produce.
         """
-        raise NotImplementedError
+        for variable in self.variables:
+            if variable.name == name:
+                return variable
+        known = sorted(v.name for v in self.variables)
+        raise AdapterError(f"{self.name} does not produce {name!r}; it produces {known}")
 
     def convention_for(self, variable: str) -> TimeConvention:
         """Return the time convention for one variable.
@@ -147,7 +166,7 @@ class Adapter(ABC):
         this. An override may change the label but never ``utc_offset``,
         so every variable of a source shares one grid.
         """
-        raise NotImplementedError
+        return self.time_convention
 
     def plan(self, site: Site, variables: tuple[str, ...], start: pd.Timestamp, end: pd.Timestamp) -> list[FetchRequest]:
         """Split a wish into requests the source accepts.
@@ -162,14 +181,27 @@ class Adapter(ABC):
             AdapterError: If any variable is not produced by this adapter.
             ValueError: As ``FetchRequest`` does for bad times.
         """
-        raise NotImplementedError
+        names = tuple(sorted(set(variables)))
+        for name in names:
+            self.variable(name)
+        if self.max_span is None:
+            return [FetchRequest(site, names, start, end)]
+        if not pd.Timestamp(start) < pd.Timestamp(end):
+            raise ValueError(f"start {start} must be before end {end}")
+        requests = []
+        cursor = pd.Timestamp(start)
+        while cursor < end:
+            stop = min(cursor + self.max_span, pd.Timestamp(end))
+            requests.append(FetchRequest(site, names, cursor, stop))
+            cursor = stop
+        return requests
 
     def cost(self, request: FetchRequest) -> float:
         """Return how many calls the source will count for this request.
 
         The default is 1.0. The rate limiter takes this many units.
         """
-        raise NotImplementedError
+        return 1.0
 
     def is_provisional(self, request: FetchRequest, now: pd.Timestamp) -> bool:
         """True if any part of the request falls within ``provisional_age`` of ``now``.
@@ -179,7 +211,9 @@ class Adapter(ABC):
         requests are cached under the fetch date (a vintage), so each
         revision keeps its own raw file.
         """
-        raise NotImplementedError
+        if self.provisional_age is None:
+            return False
+        return request.end > pd.Timestamp(now) - self.provisional_age
 
     def credential(self) -> str | None:
         """Return the API key from ``credential_env``, or ``None`` if none is needed.
@@ -189,7 +223,12 @@ class Adapter(ABC):
                 missing or empty. The message names the variable and never
                 prints a value.
         """
-        raise NotImplementedError
+        if self.credential_env is None:
+            return None
+        value = os.environ.get(self.credential_env, "")
+        if not value:
+            raise AdapterError(f"{self.name} needs an API key in the environment variable {self.credential_env}")
+        return value
 
     def limiter(self, state_dir: str | Path | None = None) -> RateLimiter:
         """Build a rate limiter from ``rate_limits``.
@@ -197,7 +236,8 @@ class Adapter(ABC):
         With ``state_dir``, the limiter's log lives in
         ``state_dir/<name>.json`` so daily allowances survive restarts.
         """
-        raise NotImplementedError
+        state_path = Path(state_dir) / f"{self.name}.json" if state_dir is not None else None
+        return RateLimiter(self.name, self.rate_limits, state_path=state_path)
 
     @abstractmethod
     def request_description(self, request: FetchRequest) -> dict[str, Any]:

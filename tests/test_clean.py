@@ -20,7 +20,18 @@ from pointseries.clean import (
 )
 from pointseries.provenance import Step
 from pointseries.variables import Kind
-from tests.helpers import BT, DAY, Q, grid, make_frame, qualities, rows, times, ts, values
+from tests.helpers import (
+    BT,
+    DAY,
+    Q,
+    grid,
+    make_frame,
+    qualities,
+    rows,
+    times,
+    ts,
+    values,
+)
 
 H = timedelta(hours=1)
 NAN = float("nan")
@@ -154,7 +165,7 @@ class TestRegularize:
         t = pd.DatetimeIndex([ts("2024-01-01 00:00"), ts("2024-01-01 01:30")])
         out, step = regularize(make_frame(t, [1.0, 2.0]), timedelta(minutes=30))
         assert len(out) == 4
-        assert step.params == {"interval": "PT30M"}
+        assert step.params == {"interval": "PT30M", "utc_offset": "+00:00"}
 
     def test_two_series(self):
         t = grid("2024-01-01", 2)
@@ -199,8 +210,14 @@ class TestCheckStepChange:
     def test_flags_the_later_value(self):
         f = make_frame(grid("2024-01-01", 4), [10.0, 12.0, 30.0, 31.0])
         out, step = unchanged(check_step_change, f, 5.0, H)
+        assert qualities(out) == ["ok", "ok", "suspect_step", "ok"]
+        assert step == Step("check_step_change", {"max_change": 5.0, "interval": "PT1H"}, 1)
+
+    def test_a_spike_flags_itself_and_the_return(self):
+        f = make_frame(grid("2024-01-01", 4), [10.0, 12.0, 30.0, 13.0])
+        out, step = check_step_change(f, 5.0, H)
         assert qualities(out) == ["ok", "ok", "suspect_step", "suspect_step"]
-        assert step == Step("check_step_change", {"max_change": 5.0, "interval": "PT1H"}, 2)
+        assert step.changed == 2
 
     def test_limit_is_not_exceeded_at_equality(self):
         f = make_frame(grid("2024-01-01", 2), [10.0, 15.0])

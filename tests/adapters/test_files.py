@@ -13,7 +13,20 @@ from pointseries.provenance import Licence
 from pointseries.schema import CANONICAL_COLUMNS
 from pointseries.timeconv import Label, TimeConvention
 from pointseries.variables import Kind, Variable
-from tests.helpers import BT, DAY, GELEPHU, Q, RAIN, TEMP, THIMPHU, grid, qualities, times, ts, values
+from tests.helpers import (
+    BT,
+    DAY,
+    GELEPHU,
+    RAIN,
+    TEMP,
+    THIMPHU,
+    Q,
+    grid,
+    qualities,
+    times,
+    ts,
+    values,
+)
 
 LOAD = Variable("load", "MW", Kind.MEAN, "Feeder load", (0.0, 500.0))
 RESEARCH = Licence("Research only", "https://example.org/terms", "Data courtesy of the utility", False)
