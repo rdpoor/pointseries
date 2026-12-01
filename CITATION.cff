@@ -9,6 +9,7 @@ authors:
     given-names: R. D.
 version: 0.1.0
 license: MIT
+doi: 10.5281/zenodo.24721719
 repository-code: "https://github.com/rdpoor/pointseries"
 abstract: >-
   A domain-free Python framework that fetches point time series from APIs and

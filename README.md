@@ -1,5 +1,7 @@
 # pointseries
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24721719.svg)](https://doi.org/10.5281/zenodo.24721719)
+
 pointseries fetches time series for named points on the ground, cleans them,
 caches them and hands them to a model as a regular table at whatever
 interval the model needs: 15-minute load, hourly weather, daily rainfall.
@@ -11,10 +13,9 @@ caching and provenance. Knowledge of a particular source (Open-Meteo, a
 utility's CSV export) lives in its adapter. Knowledge of a particular project
 (which sites, which years) lives in the project that calls it.
 
-> **Status:** version 0.1.0, implemented and passing its unit tests; not yet
-> released. It is designed to meet a peer-reviewed journal's data and code
-> requirements; see [Publishing results](#publishing-results) for how, and
-> for the steps still open before a first paper.
+> **Status:** version 0.1.0, released and archived on Zenodo. It is
+> designed to meet a peer-reviewed journal's data and code requirements;
+> see [Publishing results](#publishing-results) for how.
 
 ## What it does
 
@@ -226,9 +227,8 @@ column's manifest. It warns; it does not stop you.
 **pointseries is designed for results that go into a peer-reviewed paper.**
 What journals' data and code policies ask about the data behind a
 figure is recorded as the data is fetched and handed off, and `export`
-writes it out as a folder ready for a data repository. Two things are
-not settled by the code and are still open for this repository; they are
-listed at the end of this section.
+writes it out as a folder ready for a data repository. The code itself is
+public under the MIT licence and archived on Zenodo.
 
 | A journal asks for | What pointseries gives you |
 |---|---|
@@ -237,7 +237,7 @@ listed at the end of this section.
 | Methods precise enough to repeat | `methods.md` describes each cleaning, filling and resampling step, then lists the steps applied to each column in order, with their parameters and the number of values each changed. Checks flag values and never delete them, and `series.csv` keeps the unfilled rows, so a reviewer can check every fill. |
 | Results someone else can reproduce | The exported folder is a data root. `PointSeries(folder, ...).rebuild(request)` with its `request.json` returns the same table, value for value, without the original store or the network. With `include_raw=True` the folder also holds every raw response the manifests cite, each checked against its SHA-256 before it is copied. |
 | The software and its versions | `environment.json` records the pointseries version and commit, Python, the platform and every installed package. Exporting the same hand-off twice gives identical files, apart from the export time that `environment.json` records. |
-| The software cited | `CITATION.cff` at the top of the repository. |
+| The software cited | Each release is archived on Zenodo with a DOI, [10.5281/zenodo.24721719](https://doi.org/10.5281/zenodo.24721719), and `CITATION.cff` gives the citation. |
 
 For a paper:
 
@@ -260,6 +260,10 @@ ps.export(h, "paper_archive/", include_raw=True)
    statement, with that DOI. Cite pointseries, and every reference in
    `sources.md`.
 4. Use `methods.md` as the basis of the data part of your methods section.
+5. Cite pointseries by the DOI of the release you installed. The Zenodo
+   record at [doi.org/10.5281/zenodo.24721719](https://doi.org/10.5281/zenodo.24721719) lists every
+   release with its own DOI, and `environment.json` records which release
+   you used.
 
 A reader repeats the result from the deposited folder:
 
@@ -300,17 +304,9 @@ Limits to state in a paper, or to keep in mind:
 - **Only the sources in the table below have built-in citations.** A
   `FileAdapter` cites whatever you declare.
 
-Still open for this repository before a first paper (decisions for its
-owner, not changes the code can make):
-
-1. **Make the code public and archive a release.** The repository is
-   private. Make it public, tag `v0.1.0`, and connect it to Zenodo so the
-   release gets a DOI; add that DOI to `CITATION.cff` as `doi:`.
-2. **Complete the author entry in `CITATION.cff`**: the name as it should
-   appear in citations, and an ORCID.
-
 The code is under the MIT licence (`LICENSE`), which journals' code
-policies accept.
+policies accept. Still open: the author entry in `CITATION.cff` needs the
+name as it should appear in citations, and an ORCID.
 
 ### Notebooks
 

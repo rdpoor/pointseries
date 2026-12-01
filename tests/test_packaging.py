@@ -29,3 +29,13 @@ def test_mit_licence_everywhere():
     assert project["license-files"] == ["LICENSE"]
     cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
     assert cff["license"] == "MIT"
+
+
+def test_doi_in_citation_and_readme():
+    cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+    doi = cff["doi"]
+    assert doi == "10.5281/zenodo.24721719"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    badge = f"[![DOI](https://zenodo.org/badge/DOI/{doi}.svg)](https://doi.org/{doi})"
+    assert readme.splitlines()[2] == badge
+    assert readme.count(f"https://doi.org/{doi}") >= 2
