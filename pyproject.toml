@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Fetch, clean, cache and normalize point time series, with provenance for every value."
 readme = "README.md"
 authors = [{ name = "R. D. Poor" }]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",

@@ -226,7 +226,7 @@ column's manifest. It warns; it does not stop you.
 **pointseries is designed for results that go into a peer-reviewed paper.**
 What journals' data and code policies ask about the data behind a
 figure is recorded as the data is fetched and handed off, and `export`
-writes it out as a folder ready for a data repository. Three things are
+writes it out as a folder ready for a data repository. Two things are
 not settled by the code and are still open for this repository; they are
 listed at the end of this section.
 
@@ -303,14 +303,14 @@ Limits to state in a paper, or to keep in mind:
 Still open for this repository before a first paper (decisions for its
 owner, not changes the code can make):
 
-1. **Choose an open-source licence** and add a `LICENSE` file, such as MIT,
-   BSD-3-Clause or Apache-2.0. Most journals' code policies require one.
-   Then add the same `license:` to `CITATION.cff` and `pyproject.toml`.
-2. **Make the code public and archive a release.** The repository is
+1. **Make the code public and archive a release.** The repository is
    private. Make it public, tag `v0.1.0`, and connect it to Zenodo so the
    release gets a DOI; add that DOI to `CITATION.cff` as `doi:`.
-3. **Complete the author entry in `CITATION.cff`**: the name as it should
+2. **Complete the author entry in `CITATION.cff`**: the name as it should
    appear in citations, and an ORCID.
+
+The code is under the MIT licence (`LICENSE`), which journals' code
+policies accept.
 
 ### Notebooks
 
@@ -472,3 +472,9 @@ The docstrings enforce these. Keep them when changing code.
 Bump an adapter's `version` whenever its `parse` output could change, so
 manifests show which parser produced a series. Until 1.0, minor versions
 may break the API.
+
+---
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

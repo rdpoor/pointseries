@@ -17,3 +17,15 @@ def test_citation_file_matches_the_package():
     assert cff["version"] == project["version"]
     assert cff["authors"] and all("family-names" in a for a in cff["authors"])
     assert cff["repository-code"].startswith("https://github.com/")
+
+
+def test_mit_licence_everywhere():
+    licence = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert licence.startswith("MIT License\n")
+    assert "Copyright (c) 2026 Robert D. Poor" in licence
+    assert "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND" in licence
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+    assert cff["license"] == "MIT"
