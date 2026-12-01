@@ -17,6 +17,7 @@ from pointseries.timeconv import (
     iso_offset,
     on_grid,
     parse_duration,
+    parse_offset,
     parse_utc,
 )
 from tests.helpers import BT, DAY, H, Q, ts
@@ -308,3 +309,21 @@ class TestIsoOffset:
     def test_bad(self, offset):
         with pytest.raises(ValueError):
             iso_offset(offset)
+
+    @pytest.mark.parametrize(
+        "offset",
+        [timedelta(0), BT, timedelta(hours=-5), timedelta(hours=5, minutes=45), timedelta(hours=-3, minutes=-30),
+         timedelta(hours=14), timedelta(hours=-14)],
+    )
+    def test_parse_round_trip(self, offset):
+        assert parse_offset(iso_offset(offset)) == offset
+
+    def test_parse_values(self):
+        assert parse_offset("+06:00") == timedelta(hours=6)
+        assert parse_offset("-03:30") == timedelta(hours=-3, minutes=-30)
+        assert parse_offset("+00:00") == timedelta(0)
+
+    @pytest.mark.parametrize("text", ["06:00", "+6:00", "+0600", "+06:0", "+06:60", "+15:00", "-14:01", "Z", "", "+06:00 ", 6])
+    def test_parse_bad(self, text):
+        with pytest.raises(ValueError):
+            parse_offset(text)

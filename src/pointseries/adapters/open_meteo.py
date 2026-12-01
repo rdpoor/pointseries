@@ -20,7 +20,14 @@ precipitation) cover the preceding hour, so they are labelled at the end of
 their interval and shifted back one hour on parsing.
 
 Recent data: ERA5 settles about three months after the fact, so requests
-reaching into the last 90 days are provisional.
+reaching into the last 90 days are provisional. The API's default model
+("best match", which this adapter uses) combines ERA5, ERA5-Land and, for
+the most recent days, ECMWF's IFS HRES forecast.
+
+Citation (checked 2026-12-01 at
+https://open-meteo.com/en/docs/historical-weather-api): Open-Meteo asks
+publications to cite the Open-Meteo API, ERA5 and ERA5-Land, and to
+acknowledge Copernicus. ``licence.citation`` holds those references.
 """
 
 from __future__ import annotations
@@ -85,6 +92,25 @@ class OpenMeteoArchive(Adapter):
         url="https://open-meteo.com/en/terms",
         attribution="Weather data by Open-Meteo.com",
         commercial_use=False,
+        citation="\n".join(
+            (
+                (
+                    "Zippenfenig, P. (2023). Open-Meteo.com Weather API [Computer software]. Zenodo. "
+                    "https://doi.org/10.5281/ZENODO.7970649"
+                ),
+                (
+                    "Hersbach, H., Bell, B., Berrisford, P., Biavati, G., Horányi, A., Muñoz Sabater, J., "
+                    "Nicolas, J., Peubey, C., Radu, R., Rozum, I., Schepers, D., Simmons, A., Soci, C., "
+                    "Dee, D., Thépaut, J-N. (2023). ERA5 hourly data on single levels from 1940 to present "
+                    "[Data set]. ECMWF. https://doi.org/10.24381/cds.adbb2d47"
+                ),
+                (
+                    "Muñoz Sabater, J. (2019). ERA5-Land hourly data from 2001 to present [Data set]. "
+                    "ECMWF. https://doi.org/10.24381/CDS.E2161BAC"
+                ),
+                "Generated using Copernicus Climate Change Service information 2022.",
+            )
+        ),
     )
     time_convention: ClassVar[TimeConvention] = TimeConvention(label=Label.INSTANT)
     interval: ClassVar[timedelta] = timedelta(hours=1)

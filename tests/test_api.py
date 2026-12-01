@@ -24,7 +24,7 @@ from pointseries.adapters.files import FileAdapter
 from pointseries.adapters.open_meteo import OpenMeteoArchive
 from pointseries.cache import RawCache, request_key
 from pointseries.http import FetchError, HttpClient
-from pointseries.provenance import Licence
+from pointseries.provenance import Licence, Manifest
 from pointseries.ratelimit import WaitTooLong, Window
 from pointseries.sites import SiteError
 from pointseries.timeconv import Label, TimeConvention, TimeConventionError
@@ -505,6 +505,42 @@ class TestFrame:
         pd.testing.assert_frame_equal(h.provenance(), provenance_table(h.manifests))
         assert h.attributions() == ["Data by Example"]
 
+    def test_citations(self, make):
+        class CitedDummy(DummyAdapter):
+            name = "dummy_cited"
+            licence = Licence("CC BY 4.0", "https://example.org/open", "Data by Example", True, "Example (2024). https://doi.org/10.1/x")
+
+        ps = make(CitedDummy())
+        ps.fetch("dummy_cited", "gelephu", ["ghi"], "2024-01-01", "2024-01-02")
+        h = ps.frame([("dummy_cited", "gelephu", "ghi")], "2024-01-01", "2024-01-02")
+        assert h.citations() == ["Example (2024). https://doi.org/10.1/x"]
+
+    def test_series_holds_the_unfilled_rows_read(self, stocked):
+        h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-02")
+        assert list(h.series.columns) == list(stocked.series(*TEMP_COL).columns)
+        temp = h.series[h.series["variable"] == "temp_2m"]
+        assert times(temp) == list(grid("2024-01-01", 24))
+        assert qualities(temp)[5:7] == ["missing", "missing"]
+        assert list(h.series["variable"].drop_duplicates()) == ["temp_2m", "ghi"]
+
+    def test_series_is_whole_for_climatology(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-02", climatology=True)
+        assert len(h.series) == 48
+
+    def test_stored_and_request(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03", max_gap=H)
+        assert h.stored == [stocked.manifest(*TEMP_COL)]
+        assert h.request == {
+            "columns": [["dummy", "gelephu", "temp_2m"]],
+            "start": "2024-01-01T00:00:00+00:00",
+            "end": "2024-01-03T00:00:00+00:00",
+            "interval": "PT1H",
+            "utc_offset": "+00:00",
+            "max_gap": "PT1H",
+            "climatology": False,
+        }
+        assert stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03").request["max_gap"] is None
+
     def test_commercial_warns_and_records(self, make):
         ps = make(NcDummy(), commercial=True)
         ps.fetch("dummy_nc", "gelephu", ["ghi"], "2024-01-01", "2024-01-02")
@@ -695,3 +731,206 @@ class TestIntervalsThatDoNotDivideADay:
     def test_frame_start_off_its_grid(self, ps):
         with pytest.raises(ValueError):
             ps.frame([LOAD_105_COL], "2024-01-01", "2024-01-02")
+
+
+EXPORT_FILES = {
+    "frame.csv", "quality.csv", "completeness.csv", "provenance.csv", "series.csv", "request.json",
+    "sites.yaml", "methods.md", "sources.md", "environment.json", "SHA256SUMS",
+    "manifests/01_dummy__gelephu__temp_2m.json", "manifests/02_dummy__gelephu__ghi.json",
+}
+
+
+def files_under(folder):
+    return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+
+
+def read_wide(path):
+    out = pd.read_csv(path, header=[0, 1, 2], index_col=0)
+    out.index = pd.to_datetime(out.index, utc=True).as_unit("us")
+    return out
+
+
+class TestExport:
+    @pytest.fixture
+    def handoff(self, stocked):
+        return stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
+
+    def test_files(self, stocked, handoff, tmp_path):
+        out = stocked.export(handoff, tmp_path / "archive")
+        assert out == tmp_path / "archive"
+        found = files_under(out)
+        top = {f for f in found if not f.startswith(("clean/", "raw/"))}
+        assert top == EXPORT_FILES
+        assert not any(f.startswith("raw/") for f in found)
+        assert {f for f in found if f.startswith("clean/")} >= {
+            "clean/dummy/gelephu/temp_2m/manifest.json", "clean/dummy/gelephu/ghi/manifest.json"}
+
+    def test_tables_read_back_exactly(self, stocked, handoff, tmp_path):
+        out = stocked.export(handoff, tmp_path / "archive")
+        frame = read_wide(out / "frame.csv")
+        assert list(frame.columns) == list(handoff.frame.columns)
+        assert list(frame.columns.names) == ["site", "variable", "dataset_id"]
+        assert list(frame.index) == list(handoff.frame.index)
+        assert np.array_equal(frame.to_numpy(), handoff.frame.to_numpy(), equal_nan=True)
+        quality = read_wide(out / "quality.csv")
+        assert (quality.to_numpy() == handoff.quality.to_numpy().astype(object)).all()
+        assert (out / "frame.csv").read_text().splitlines()[4].startswith("2024-01-01T00:00:00Z,")
+        series = pd.read_csv(out / "series.csv")
+        assert len(series) == len(handoff.series)
+        assert list(series.columns) == list(handoff.series.columns)
+
+    def test_manifests_request_and_sites(self, stocked, handoff, tmp_path):
+        out = stocked.export(handoff, tmp_path / "archive")
+        for i, m in enumerate(handoff.manifests, start=1):
+            path = out / "manifests" / f"{i:02d}_{m.dataset_id}__{m.site}__{m.variable}.json"
+            assert Manifest.from_json(path.read_text(encoding="utf-8")) == m
+        assert json.loads((out / "request.json").read_text()) == handoff.request
+        assert SiteRegistry.from_yaml(out / "sites.yaml").names() == ["gelephu"]
+        assert SiteRegistry.from_yaml(out / "sites.yaml").get("gelephu") == GELEPHU
+
+    def test_methods_and_sources(self, stocked, handoff, tmp_path):
+        out = stocked.export(handoff, tmp_path / "archive")
+        methods = (out / "methods.md").read_text(encoding="utf-8")
+        for name in ("regularize", "check_range", "check_step_change", "fill_gaps"):
+            assert f"`{name}`" in methods
+        assert "dummy/gelephu/temp_2m (degC)" in methods and "max_gap=PT3H" in methods
+        sources = (out / "sources.md").read_text(encoding="utf-8")
+        for text in ("dummy", "CC BY 4.0", "https://example.org/open", "Data by Example",
+                     "2026-12-01T00:00:00Z", "Data availability"):
+            assert text in sources
+
+    def test_environment(self, stocked, handoff, tmp_path):
+        out = stocked.export(handoff, tmp_path / "archive")
+        env = json.loads((out / "environment.json").read_text())
+        assert set(env) == {"pointseries", "python", "platform", "packages", "exported_at"}
+        assert env["exported_at"] == "2026-12-01T00:00:00Z"
+        assert "pandas" in env["packages"] and env["packages"]["pandas"] == pd.__version__
+
+    def test_checksums(self, stocked, handoff, tmp_path):
+        import hashlib
+
+        out = stocked.export(handoff, tmp_path / "archive")
+        lines = (out / "SHA256SUMS").read_text().splitlines()
+        listed = {}
+        for line in lines:
+            digest, name = line.split("  ", 1)
+            listed[name] = digest
+        assert set(listed) == files_under(out) - {"SHA256SUMS"}
+        for name, digest in listed.items():
+            assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
+
+    def test_same_handoff_same_files(self, stocked, handoff, tmp_path):
+        a = stocked.export(handoff, tmp_path / "a")
+        b = stocked.export(handoff, tmp_path / "b")
+        assert files_under(a) == files_under(b)
+        for name in files_under(a):
+            assert (a / name).read_bytes() == (b / name).read_bytes(), name
+
+    def test_folder_rebuilds_the_handoff(self, stocked, handoff, tmp_path, server, clock):
+        out = stocked.export(handoff, tmp_path / "archive")
+        http = HttpClient(transport=httpx.MockTransport(server), sleep=lambda s: None)
+        with PointSeries(out, SiteRegistry.from_yaml(out / "sites.yaml"), adapters=[DummyAdapter()], http=http, clock=clock) as again:
+            h = again.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
+        pd.testing.assert_frame_equal(h.frame, handoff.frame, check_exact=True)
+        pd.testing.assert_frame_equal(h.quality, handoff.quality)
+        assert h.manifests == handoff.manifests
+        http.close()
+
+    def test_climatology_handoff_rebuilds(self, stocked, tmp_path, server, clock):
+        handoff = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-02", climatology=True)
+        out = stocked.export(handoff, tmp_path / "archive")
+        with PointSeries(out, SiteRegistry([GELEPHU]), adapters=[DummyAdapter()], clock=clock) as again:
+            h = again.frame([TEMP_COL], "2024-01-01", "2024-01-02", climatology=True)
+        pd.testing.assert_frame_equal(h.frame, handoff.frame, check_exact=True)
+        assert h.manifests == handoff.manifests
+
+    def test_raw_included_and_replayable(self, stocked, handoff, tmp_path, clock):
+        out = stocked.export(handoff, tmp_path / "archive", include_raw=True)
+        cache = RawCache(out)
+        refs = {r.key for m in handoff.manifests for r in m.raw}
+        assert {r.key for r in cache.records("dummy")} == refs
+        for m in handoff.manifests:
+            for r in m.raw:
+                assert cache.record("dummy", r.request, r.vintage).sha256 == r.sha256
+        # A fresh store answered only from the archived responses: the source refuses every call.
+        refusing = HttpClient(transport=httpx.MockTransport(lambda request: httpx.Response(403)), sleep=lambda s: None)
+        replay_root = tmp_path / "replay"
+        shutil.copytree(out / "raw", replay_root / "raw")
+        with PointSeries(replay_root, SiteRegistry([GELEPHU]), adapters=[DummyAdapter()], http=refusing, clock=clock) as again:
+            report = again.fetch("dummy", "gelephu", ["temp_2m", "ghi"], "2024-01-01", "2024-01-03")
+            assert report.ok and report.from_cache == report.requests == 1
+            for col in (TEMP_COL, GHI_COL):
+                pd.testing.assert_frame_equal(again.series(*col), stocked.series(*col))
+        refusing.close()
+
+    def test_missing_raw_leaves_nothing(self, stocked, handoff, tmp_path):
+        shutil.rmtree(tmp_path / "data" / "raw")
+        from pointseries.cache import CacheMiss
+
+        with pytest.raises(CacheMiss):
+            stocked.export(handoff, tmp_path / "archive", include_raw=True)
+        assert not (tmp_path / "archive").exists()
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    def test_corrupt_raw(self, stocked, handoff, tmp_path):
+        from pointseries.cache import CacheCorrupt
+
+        record = next(RawCache(tmp_path / "data").records("dummy"))
+        record.path.write_bytes(b"tampered")
+        with pytest.raises(CacheCorrupt):
+            stocked.export(handoff, tmp_path / "archive", include_raw=True)
+
+    def test_existing_folder(self, stocked, handoff, tmp_path):
+        (tmp_path / "empty").mkdir()
+        assert stocked.export(handoff, tmp_path / "empty") == tmp_path / "empty"
+        (tmp_path / "full").mkdir()
+        (tmp_path / "full" / "x.txt").write_text("x")
+        with pytest.raises(FileExistsError):
+            stocked.export(handoff, tmp_path / "full")
+
+
+class TestRebuild:
+    def test_same_handoff(self, stocked):
+        h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
+        again = stocked.rebuild(h.request)
+        pd.testing.assert_frame_equal(again.frame, h.frame, check_exact=True)
+        pd.testing.assert_frame_equal(again.quality, h.quality)
+        assert again.manifests == h.manifests
+        assert again.request == h.request
+
+    def test_every_option(self, stocked):
+        h = stocked.frame(
+            [TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03",
+            interval=DAY, utc_offset=timedelta(hours=6), max_gap=timedelta(hours=1), climatology=True,
+        )
+        again = stocked.rebuild(h.request)
+        assert again.request == h.request
+        pd.testing.assert_frame_equal(again.frame, h.frame, check_exact=True)
+        assert again.manifests == h.manifests
+
+    def test_from_an_exported_folder(self, stocked, tmp_path, clock):
+        h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03", max_gap=timedelta(hours=1))
+        out = stocked.export(h, tmp_path / "archive")
+        request = json.loads((out / "request.json").read_text(encoding="utf-8"))
+        with PointSeries(out, SiteRegistry.from_yaml(out / "sites.yaml"), adapters=[DummyAdapter()], clock=clock) as again:
+            rebuilt = again.rebuild(request)
+        pd.testing.assert_frame_equal(rebuilt.frame, h.frame, check_exact=True)
+        pd.testing.assert_frame_equal(rebuilt.quality, h.quality)
+        assert rebuilt.manifests == h.manifests
+
+    @pytest.mark.parametrize("key", ["columns", "start", "end", "interval", "utc_offset", "max_gap", "climatology"])
+    def test_missing_key(self, stocked, key):
+        request = dict(stocked.frame([TEMP_COL], "2024-01-01", "2024-01-02").request)
+        del request[key]
+        with pytest.raises(ValueError, match=key):
+            stocked.rebuild(request)
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [("interval", "P1M"), ("interval", 3600), ("utc_offset", "6"), ("max_gap", "soon"), ("columns", ["temp_2m"])],
+    )
+    def test_unreadable_value(self, stocked, key, value):
+        request = dict(stocked.frame([TEMP_COL], "2024-01-01", "2024-01-02").request)
+        request[key] = value
+        with pytest.raises(ValueError):
+            stocked.rebuild(request)

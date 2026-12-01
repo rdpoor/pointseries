@@ -11,9 +11,10 @@ caching and provenance. Knowledge of a particular source (Open-Meteo, a
 utility's CSV export) lives in its adapter. Knowledge of a particular project
 (which sites, which years) lives in the project that calls it.
 
-> **Status:** docstrings and unit tests are written; the code is not. The
-> tests fail by design until each module is implemented. See
-> [Development method](#development-method).
+> **Status:** version 0.1.0, implemented and passing its unit tests; not yet
+> released. It is designed to meet a peer-reviewed journal's data and code
+> requirements; see [Publishing results](#publishing-results) for how, and
+> for the steps still open before a first paper.
 
 ## What it does
 
@@ -84,6 +85,8 @@ h.frame          # hourly values (Open-Meteo's interval), one column per series
 h.completeness   # fraction ok / suspect / filled / climatology / missing, per column
 h.provenance()   # one row per column: source, licence, raw files, steps
 h.attributions() # text to put under a figure
+h.citations()    # references to cite for the data
+ps.export(h, "archive/")  # everything behind h, ready to deposit
 ```
 
 Running the same `fetch` again sends nothing: the store already holds the
@@ -218,13 +221,105 @@ then issues a `LicenceWarning` for every column whose licence forbids that,
 lists the warnings in `Handoff.warnings`, and writes each one into that
 column's manifest. It warns; it does not stop you.
 
+### Publishing results
+
+**pointseries is designed for results that go into a peer-reviewed paper.**
+What journals' data and code policies ask about the data behind a
+figure is recorded as the data is fetched and handed off, and `export`
+writes it out as a folder ready for a data repository. Three things are
+not settled by the code and are still open for this repository; they are
+listed at the end of this section.
+
+| A journal asks for | What pointseries gives you |
+|---|---|
+| The data deposited, with a data-availability statement | `ps.export(h, folder)` writes the hand-off, its quality flags, the unfilled rows it was built from, a manifest per column and the sites, as CSV, JSON, YAML and Markdown, with a SHA-256 for every file in `SHA256SUMS`. `sources.md` ends with a draft data-availability statement. |
+| Each data source cited, on its terms | Each adapter's `Licence` carries the references its terms ask for. `h.citations()` lists them, and `sources.md` gives them per dataset with the licence, attribution, whether paid work may use it and when the raw responses were retrieved. Open-Meteo cites its own Zenodo DOI, ERA5 and ERA5-Land, and the Copernicus acknowledgement. For your own files, put the references in `Licence(citation=...)`. |
+| Methods precise enough to repeat | `methods.md` describes each cleaning, filling and resampling step, then lists the steps applied to each column in order, with their parameters and the number of values each changed. Checks flag values and never delete them, and `series.csv` keeps the unfilled rows, so a reviewer can check every fill. |
+| Results someone else can reproduce | The exported folder is a data root. `PointSeries(folder, ...).rebuild(request)` with its `request.json` returns the same table, value for value, without the original store or the network. With `include_raw=True` the folder also holds every raw response the manifests cite, each checked against its SHA-256 before it is copied. |
+| The software and its versions | `environment.json` records the pointseries version and commit, Python, the platform and every installed package. Exporting the same hand-off twice gives identical files, apart from the export time that `environment.json` records. |
+| The software cited | `CITATION.cff` at the top of the repository. |
+
+For a paper:
+
+```python
+h = ps.frame(columns, "2015-01-01", "2025-01-01",
+             interval=timedelta(days=1), utc_offset=timedelta(hours=6))
+ps.export(h, "paper_archive/", include_raw=True)
+```
+
+1. Install pointseries from a tagged release, not an editable checkout, so
+   that `environment.json` names the exact commit:
+   `uv add "pointseries @ git+https://github.com/rdpoor/pointseries@v0.1.0"`.
+   Commit your own project's `uv.lock`.
+2. Read `sources.md`. Leave out `include_raw` if any source's terms forbid
+   passing on its raw responses; the archive then still lets a reader
+   check and rebuild the result, and each manifest records the request
+   that retrieves a response again.
+3. Deposit the folder in a repository that issues a DOI, such as Zenodo.
+   Edit the draft statement in `sources.md` into your data-availability
+   statement, with that DOI. Cite pointseries, and every reference in
+   `sources.md`.
+4. Use `methods.md` as the basis of the data part of your methods section.
+
+A reader repeats the result from the deposited folder:
+
+```python
+import json
+from pathlib import Path
+
+from pointseries import PointSeries, SiteRegistry
+
+folder = Path("paper_archive")
+with PointSeries(folder, SiteRegistry.from_yaml(folder / "sites.yaml")) as ps:
+    h = ps.rebuild(json.loads((folder / "request.json").read_text()))
+```
+
+Then `sha256sum -c SHA256SUMS`, run in the folder, confirms that nothing in
+it has changed since it was exported.
+
+Limits to state in a paper, or to keep in mind:
+
+- **Reproduce from the archive, not from the source.** Open-Meteo revises
+  its most recent days (ERA5T, then ERA5) and can change which model
+  serves a location, so fetching the same dates later may give different
+  values. The archive holds the values that were used.
+- **Re-running `fetch` on an archive's `raw/` is an audit, not the main
+  route.** It is answered from the archive only for the same requests, so
+  use the same sites, variables and dates. A response for data that was
+  still provisional when fetched (the last few days) is keyed by the day it
+  was fetched, so a later run asks the source for it again.
+- **Results depend on library versions.** Resampling and interpolation run
+  in pandas and NumPy, whose last digits can change between releases.
+  `environment.json` records the versions used.
+- **An editable install records no commit.** `environment.json` then names
+  only the version, which does not pin the code.
+- **`rebuild` needs the same adapters.** Built-in adapters are found by
+  name. A `FileAdapter` is defined in your project's code, so deposit that
+  code with the paper and pass the adapter to `PointSeries` as you did when
+  fetching; the file itself is not read again.
+- **Only the sources in the table below have built-in citations.** A
+  `FileAdapter` cites whatever you declare.
+
+Still open for this repository before a first paper (decisions for its
+owner, not changes the code can make):
+
+1. **Choose an open-source licence** and add a `LICENSE` file, such as MIT,
+   BSD-3-Clause or Apache-2.0. Most journals' code policies require one.
+   Then add the same `license:` to `CITATION.cff` and `pyproject.toml`.
+2. **Make the code public and archive a release.** The repository is
+   private. Make it public, tag `v0.1.0`, and connect it to Zenodo so the
+   release gets a DOI; add that DOI to `CITATION.cff` as `doi:`.
+3. **Complete the author entry in `CITATION.cff`**: the name as it should
+   appear in citations, and an ORCID.
+
 ### Notebooks
 
 Notebooks call the package and hold no fetching or cleaning logic of their
 own. Use [marimo](https://marimo.io) for exploration, because its notebooks
 are plain `.py` files that diff cleanly and re-run dependent cells
 automatically, and [Quarto](https://quarto.org) for finished reports. Put
-`h.provenance()` and `h.attributions()` under any published result.
+`h.provenance()` and `h.attributions()` under any published result, and
+cite `h.citations()`.
 
 ### Data sources
 
@@ -251,6 +346,7 @@ data/
   clean/<dataset>/<site>/<variable>/<year>.parquet
   clean/<dataset>/<site>/<variable>/manifest.json
   ratelimit/<dataset>.json          call log, so daily limits survive restarts
+  quarantine/<dataset>/<key>-<time>.{bin,json}   responses that could not be parsed, with the error
 ```
 
 Deleting `clean/` loses nothing: `raw/` rebuilds it without a single
@@ -268,18 +364,18 @@ extending the core.
 ```
 src/pointseries/
   __init__.py        public names
-  api.py             PointSeries session: fetch, series, frame
+  api.py             PointSeries session: fetch, series, frame, rebuild, export
   sites.py           Site, SiteRegistry
   variables.py       Kind, Variable, VariableCatalogue
   units.py           fixed unit table and convert()
-  timeconv.py        TimeConvention, parse_utc, grid helpers, iso_duration, iso_offset
+  timeconv.py        TimeConvention, parse_utc, grid helpers, ISO durations and offsets
   schema.py          canonical columns, Quality, validate
   ratelimit.py       multi-window RateLimiter with a persisted call log
   retry.py           RetryPolicy: what to retry, how long to wait
   http.py            HttpClient: sync httpx, limiter + retry + timeout
   cache.py           RawCache: write-once, atomic, keyed by request; quarantine
   store.py           CleanStore: Parquet per series and year
-  provenance.py      Licence, Manifest, check_licences, provenance_table
+  provenance.py      Licence, Manifest, citations, check_licences, provenance_table
   clean.py           regularize, checks, gap fills, resample
   adapters/
     __init__.py      registry: register, create, available

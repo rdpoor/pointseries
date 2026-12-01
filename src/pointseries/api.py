@@ -31,20 +31,28 @@ It never downloads; call ``fetch`` first.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+import hashlib
+import json
+import os
+import platform
+import shutil
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from importlib import metadata
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import numpy as np
 import pandas as pd
+import yaml
 
 from pointseries import adapters as _adapters
 from pointseries import clean
 from pointseries import provenance as _provenance
 from pointseries.adapters.base import Adapter, AdapterError, FetchRequest
-from pointseries.cache import RawCache
+from pointseries.cache import CacheCorrupt, RawCache
 from pointseries.http import FetchError, HttpClient
 from pointseries.provenance import (
     Manifest,
@@ -55,7 +63,7 @@ from pointseries.provenance import (
     provenance_table,
 )
 from pointseries.ratelimit import RateLimiter, WaitTooLong
-from pointseries.schema import Quality
+from pointseries.schema import Quality, empty_frame
 from pointseries.sites import SiteRegistry
 from pointseries.store import CleanStore
 from pointseries.timeconv import (
@@ -65,6 +73,8 @@ from pointseries.timeconv import (
     iso_duration,
     iso_offset,
     on_grid,
+    parse_duration,
+    parse_offset,
     parse_utc,
 )
 from pointseries.variables import Kind, VariableCatalogue
@@ -118,6 +128,134 @@ def _all_missing(times: pd.DatetimeIndex, dataset_id: str, site: str, variable: 
     )
 
 
+_CSV_TIME = "%Y-%m-%dT%H:%M:%SZ"
+
+_STEP_TEXT = {
+    "regularize": "puts the series on a regular grid of `interval` on the `utc_offset` clock; "
+    "an interval with no value gets a `missing` row.",
+    "check_range": "flags values outside [`low`, `high`] as `suspect_range`; the values are kept.",
+    "check_step_change": "flags a value that differs from the value one `interval` earlier by more than "
+    "`max_change` as `suspect_step`; the values are kept.",
+    "fill_gaps": "fills each run of `missing` values spanning at most `max_gap` by straight-line "
+    "interpolation between the values either side; filled values are marked `filled`.",
+    "fill_climatology": "fills remaining `missing` values with the mean of `ok` values at the same month "
+    "and time of day, on the `utc_offset` clock, where at least `min_years` years contribute; "
+    "those values are marked `climatology`.",
+    "resample": "changes the interval from `from` to `to` by kind: sums add whole input intervals, means "
+    "average them, and instantaneous values are taken at, or interpolated to, each target time. A "
+    "target interval with any `missing` input is `missing`.",
+    "licence_check": "records a licence warning raised for a commercial run.",
+}
+
+
+def _methods_text(manifests: Sequence[Manifest]) -> str:
+    """The ``methods.md`` text: what each step does, then each column's steps."""
+    lines = [
+        "# Methods",
+        "",
+        (
+            f"Built with pointseries {framework_revision()}. Times are UTC, and each value is "
+            "labelled with the start of its interval."
+        ),
+        "",
+        "## What each step does",
+        "",
+    ]
+    used = list(dict.fromkeys(st.name for m in manifests for st in m.steps))
+    for name in used:
+        lines.append(f"- `{name}`: {_STEP_TEXT.get(name, 'a step outside pointseries; see its parameters.')}")
+    lines += ["", "## Columns", ""]
+    for m in manifests:
+        lines += [
+            f"### {m.dataset_id}/{m.site}/{m.variable} ({m.unit})",
+            "",
+            f"Source adapter `{m.adapter}`, version {m.adapter_version}; {len(m.raw)} raw responses.",
+            "",
+        ]
+        for i, st in enumerate(m.steps, start=1):
+            params = ", ".join(f"{k}={v}" for k, v in st.params.items())
+            text = f"{i}. `{st.name}`" + (f" ({params})" if params else "") + f": {st.changed} rows changed."
+            if st.note:
+                text += f" Note: {st.note}"
+            lines.append(text)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _sources_text(manifests: Sequence[Manifest], include_raw: bool) -> str:
+    """The ``sources.md`` text: each dataset's terms and citations, then a draft statement."""
+    groups: dict[str, list[Manifest]] = {}
+    for m in manifests:
+        groups.setdefault(m.dataset_id, []).append(m)
+    lines = ["# Data sources", ""]
+    spans = []
+    for dataset_id, members in groups.items():
+        lic = members[0].licence
+        fetched = sorted(pd.Timestamp(r.fetched_at).tz_convert("UTC") for m in members for r in m.raw)
+        refs = len({r.key for m in members for r in m.raw})
+        if fetched:
+            retrieved = f"{fetched[0].strftime(_CSV_TIME)} to {fetched[-1].strftime(_CSV_TIME)}, {refs} raw responses"
+            spans.append((dataset_id, fetched[0], fetched[-1]))
+        else:
+            retrieved = "not recorded"
+        lines += [
+            f"## {dataset_id}",
+            "",
+            "- Used for: " + ", ".join(f"{m.site}/{m.variable}" for m in members),
+            f"- Licence: {lic.name}, terms at {lic.url}",
+            f"- Paid work: {'allowed' if lic.commercial_use else 'not allowed'} under these terms",
+            f"- Attribution: {lic.attribution}",
+            f"- Retrieved: {retrieved} (each response's SHA-256 is in the manifests)",
+        ]
+        cites = _provenance.citations(members)
+        if cites:
+            lines.append("- Cite:")
+            lines += [f"  - {c}" for c in cites]
+        lines.append("")
+    if spans:
+        first = min(s[1] for s in spans).strftime("%Y-%m-%d")
+        last = max(s[2] for s in spans).strftime("%Y-%m-%d")
+        when = f" between {first} and {last}"
+    else:
+        when = ""
+    names = ", ".join(groups)
+    raw = (
+        "The raw responses are included under raw/."
+        if include_raw
+        else "The raw responses are not included; each manifest records the request that retrieves "
+        "a response again and the SHA-256 of the response used."
+    )
+    lines += [
+        "## Data availability (draft)",
+        "",
+        (
+            f"The input data were retrieved from {names}{when} under the terms listed above. This "
+            "archive holds the processed series (frame.csv), the quality flag of each value "
+            "(quality.csv), the unfilled source rows (series.csv), a manifest for each column "
+            "recording its raw responses and processing steps, and a SHA-256 checksum for every "
+            f"file. {raw}"
+        ),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _environment(exported_at: str) -> dict[str, Any]:
+    """The ``environment.json`` document."""
+    packages: dict[str, str] = {}
+    for dist in metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            packages.setdefault(name, dist.version)
+    return {
+        "pointseries": framework_revision(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "packages": dict(sorted(packages.items(), key=lambda kv: kv[0].lower())),
+        "exported_at": exported_at,
+    }
+
+
 @dataclass
 class FetchReport:
     """What one ``PointSeries.fetch`` call did.
@@ -166,6 +304,19 @@ class Handoff:
         manifests: One per column, in column order, including the fill and
             resample steps applied for this hand-off.
         warnings: Licence warnings raised while building it.
+        series: The stored canonical rows behind the frame, unfilled, as
+            ``frame`` read them: for each column, the span of its source's
+            grid that the column was built from, or the whole stored series
+            for a column filled from climatology, which draws on other
+            years. Sorted by column order, then time. With ``stored``, this
+            is everything needed to build the same hand-off again.
+        stored: Each column's manifest as stored when the frame was built,
+            before this hand-off's own steps, in column order.
+        request: The ``frame`` call, as JSON values: ``columns`` (lists of
+            dataset, site, variable), ``start`` and ``end`` (UTC, ISO
+            8601), ``interval`` (ISO 8601 duration), ``utc_offset``
+            (``"+06:00"``), ``max_gap`` (duration or ``None``) and
+            ``climatology``. ``PointSeries.rebuild`` reads it back.
     """
 
     frame: pd.DataFrame
@@ -173,6 +324,9 @@ class Handoff:
     completeness: pd.DataFrame
     manifests: list[Manifest]
     warnings: list[str] = field(default_factory=list)
+    series: pd.DataFrame = field(default_factory=empty_frame)
+    stored: list[Manifest] = field(default_factory=list)
+    request: dict[str, Any] = field(default_factory=dict)
 
     def provenance(self) -> pd.DataFrame:
         """Return ``pointseries.provenance.provenance_table(self.manifests)``."""
@@ -181,6 +335,10 @@ class Handoff:
     def attributions(self) -> list[str]:
         """Return the attribution texts to show with this data."""
         return _provenance.attributions(self.manifests)
+
+    def citations(self) -> list[str]:
+        """Return the references the data's sources ask a publication to cite."""
+        return _provenance.citations(self.manifests)
 
 
 class PointSeries:
@@ -525,6 +683,10 @@ class PointSeries:
         each affected manifest as a ``licence_check`` step whose note holds
         the text.
 
+        The hand-off also keeps the unfilled rows it was built from
+        (``Handoff.series``), the stored manifests (``Handoff.stored``) and
+        this call (``Handoff.request``), so ``export`` can archive it.
+
         Raises:
             ValueError: If ``columns`` is empty or repeats a column;
                 ``start`` is not before ``end``; either is off the frame's
@@ -570,6 +732,7 @@ class PointSeries:
         values: dict[tuple[str, str, str], np.ndarray] = {}
         quals: dict[tuple[str, str, str], np.ndarray] = {}
         manifests: list[Manifest] = []
+        read_parts: list[pd.DataFrame] = []
         for (dataset_id, site, variable), adapter, manifest in zip(columns, sources, stored, strict=True):
             label = f"{dataset_id}/{site}/{variable}"
             definition = adapter.variable(variable)
@@ -582,7 +745,14 @@ class PointSeries:
             hi = ceil_to_grid(end_t, src_interval, src_offset)
             if not same_grid and definition.kind is Kind.INSTANTANEOUS:
                 hi = hi + pd.Timedelta(src_interval)
-            rows = self._store.read(dataset_id, site, variable, lo, hi)
+            if climatology:
+                everything = self._store.read(dataset_id, site, variable)
+                inside = (everything["time_utc"] >= lo) & (everything["time_utc"] < hi)
+                rows = everything[inside].reset_index(drop=True)
+                read_parts.append(everything)
+            else:
+                rows = self._store.read(dataset_id, site, variable, lo, hi)
+                read_parts.append(rows)
             if len(rows) == 0:
                 grid = pd.date_range(lo, hi, freq=pd.Timedelta(src_interval), inclusive="left").as_unit(TIME_UNIT)
                 rows = _all_missing(grid, dataset_id, site, variable, manifest.unit)
@@ -595,7 +765,7 @@ class PointSeries:
             rows, step = clean.fill_gaps(rows, gap, src_interval)
             steps.append(step)
             if climatology:
-                rows, step = self._climatology(rows, dataset_id, site, variable, lo, hi, src_offset)
+                rows, step = self._climatology(rows, everything, lo, hi, src_offset)
                 steps.append(step)
             if not same_grid:
                 try:
@@ -627,20 +797,28 @@ class PointSeries:
                 m if m.licence.commercial_use else m.with_step(Step("licence_check", {}, 0, next(pending)))
                 for m in manifests
             ]
-        return Handoff(frame, quality, completeness, manifests, texts)
+        parts = [p for p in read_parts if len(p)]
+        series = pd.concat(parts, ignore_index=True) if parts else empty_frame()
+        request = {
+            "columns": [list(c) for c in columns],
+            "start": start_t.isoformat(),
+            "end": end_t.isoformat(),
+            "interval": iso_duration(interval),
+            "utc_offset": iso_offset(utc_offset),
+            "max_gap": iso_duration(max_gap) if max_gap is not None else None,
+            "climatology": bool(climatology),
+        }
+        return Handoff(frame, quality, completeness, manifests, texts, series, list(stored), request)
 
+    @staticmethod
     def _climatology(
-        self,
         rows: pd.DataFrame,
-        dataset_id: str,
-        site: str,
-        variable: str,
+        everything: pd.DataFrame,
         lo: pd.Timestamp,
         hi: pd.Timestamp,
         utc_offset: timedelta,
     ) -> tuple[pd.DataFrame, Step]:
         """Fill ``rows`` (the span ``[lo, hi)``) from other years of the stored series."""
-        everything = self._store.read(dataset_id, site, variable)
         times = everything["time_utc"]
         outside = everything[(times < lo) | (times >= hi)]
         combined = pd.concat([outside, rows], ignore_index=True) if len(outside) else rows.reset_index(drop=True)
@@ -668,6 +846,180 @@ class PointSeries:
             column = quality[key].astype(object)
             records.append({g: (column.isin(members).sum() / n if n else 0.0) for g, members in groups.items()})
         return pd.DataFrame.from_records(records, index=col_index, columns=list(groups))
+
+    def export(self, handoff: Handoff, directory: str | Path, *, include_raw: bool = False) -> Path:
+        """Write a hand-off and everything behind it to a folder, for a journal's archive.
+
+        The folder is meant for a data repository such as Zenodo, or a
+        journal's supplementary material. It is built beside ``directory``
+        and renamed into place once complete, so it never appears half
+        written. Files, all UTF-8:
+
+        * ``frame.csv`` and ``quality.csv``: the wide tables, with one
+          header row per column level (``site``, ``variable``,
+          ``dataset_id``) and times in UTC as ``2024-01-01T00:00:00Z``.
+          Numbers are written at full precision, so reading them back gives
+          the same floats.
+        * ``completeness.csv`` and ``provenance.csv``.
+        * ``series.csv``: ``Handoff.series``, the unfilled rows each column
+          was built from, so every flag, fill and resample can be checked.
+        * ``manifests/NN_<dataset>__<site>__<variable>.json``: one per
+          column (``NN`` from ``01``, in column order), including the
+          hand-off's own steps.
+        * ``request.json``: ``Handoff.request``.
+        * ``sites.yaml``: the sites the columns use, readable by
+          ``SiteRegistry.from_yaml``.
+        * ``methods.md``: what each step does, then for each column the
+          steps applied, in order, with their parameters and the rows each
+          changed; material for a methods section.
+        * ``sources.md``: for each dataset, the columns that use it, its
+          licence and terms, attribution, references to cite, whether paid
+          work may use it, and when its raw responses were retrieved; then a
+          draft data-availability statement.
+        * ``environment.json``: ``framework_revision()``, the Python version
+          and platform, every installed distribution with its version, and
+          ``exported_at`` from the session clock.
+        * ``clean/``: each column's stored rows (``Handoff.series``) and
+          stored manifest (``Handoff.stored``), laid out as a ``CleanStore``.
+          The folder is therefore a data root: ``PointSeries(folder,
+          SiteRegistry.from_yaml(folder / "sites.yaml"), adapters=...)``
+          given the same adapters rebuilds the same hand-off with
+          ``rebuild``, without the original store.
+        * ``raw/``, only with ``include_raw``: every raw response that the
+          columns' manifests cite, with its sidecar, in the ``RawCache``
+          layout, each checked against the SHA-256 in the manifest. Re-run
+          the original ``fetch`` calls on the folder and they are answered
+          from these files. Include them only where each source's licence
+          allows redistribution; ``sources.md`` lists the terms.
+        * ``SHA256SUMS``: the SHA-256 of every other file, in the format
+          ``sha256sum -c`` checks.
+
+        Exporting the same hand-off twice with the same clock gives
+        identical files.
+
+        Returns:
+            The folder's path.
+
+        Raises:
+            FileExistsError: If ``directory`` exists and is not empty.
+            pointseries.cache.CacheMiss: With ``include_raw``, if a cited raw
+                response is not in the cache.
+            pointseries.cache.CacheCorrupt: With ``include_raw``, if a cited
+                raw response no longer matches its recorded SHA-256.
+        """
+        target = Path(directory)
+        if target.exists() and (not target.is_dir() or any(target.iterdir())):
+            raise FileExistsError(f"{target} exists and is not empty")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
+        try:
+            self._write_export(handoff, work, include_raw)
+            if target.exists():
+                target.rmdir()
+            os.replace(work, target)
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+        return target
+
+    def _write_export(self, handoff: Handoff, out: Path, include_raw: bool) -> None:
+        """Write every export file into ``out``."""
+        handoff.frame.to_csv(out / "frame.csv", date_format=_CSV_TIME)
+        handoff.quality.to_csv(out / "quality.csv", date_format=_CSV_TIME)
+        handoff.completeness.to_csv(out / "completeness.csv")
+        handoff.provenance().to_csv(out / "provenance.csv", index=False, date_format=_CSV_TIME)
+        handoff.series.to_csv(out / "series.csv", index=False, date_format=_CSV_TIME)
+        (out / "manifests").mkdir()
+        for i, m in enumerate(handoff.manifests, start=1):
+            name = f"{i:02d}_{m.dataset_id}__{m.site}__{m.variable}.json"
+            (out / "manifests" / name).write_text(m.to_json(), encoding="utf-8")
+        (out / "request.json").write_text(json.dumps(handoff.request, indent=2), encoding="utf-8")
+        site_names = list(dict.fromkeys(m.site for m in handoff.manifests))
+        site_docs = []
+        for name in site_names:
+            site = self.sites.get(name)
+            doc = {"name": site.name, "latitude": site.latitude, "longitude": site.longitude}
+            if site.elevation_m is not None:
+                doc["elevation_m"] = site.elevation_m
+            doc["timezone"] = site.timezone
+            if site.tags:
+                doc["tags"] = list(site.tags)
+            site_docs.append(doc)
+        (out / "sites.yaml").write_text(yaml.safe_dump(site_docs, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        (out / "methods.md").write_text(_methods_text(handoff.manifests), encoding="utf-8")
+        (out / "sources.md").write_text(_sources_text(handoff.manifests, include_raw), encoding="utf-8")
+        exported_at = pd.Timestamp(self._clock()).tz_convert("UTC").strftime(_CSV_TIME)
+        (out / "environment.json").write_text(json.dumps(_environment(exported_at), indent=2), encoding="utf-8")
+
+        store = CleanStore(out)
+        series = handoff.series
+        for m in handoff.stored:
+            mine = (series["dataset_id"] == m.dataset_id) & (series["site"] == m.site) & (series["variable"] == m.variable)
+            part = series[mine].reset_index(drop=True) if len(series) else empty_frame()
+            store.write(part, m)
+
+        if include_raw:
+            archive = RawCache(out)
+            for m in handoff.manifests:
+                for ref in m.raw:
+                    data = self._cache.get(m.adapter, ref.request, ref.vintage)
+                    record = self._cache.record(m.adapter, ref.request, ref.vintage)
+                    if record.key != ref.key or record.sha256 != ref.sha256:
+                        raise CacheCorrupt(
+                            f"{m.adapter}: cached response {record.key} does not match the manifest's "
+                            f"key {ref.key} and SHA-256 {ref.sha256[:12]}"
+                        )
+                    archive.put(m.adapter, ref.request, data, vintage=ref.vintage, fetched_at=record.fetched_at)
+
+        files = sorted(p for p in out.rglob("*") if p.is_file())
+        lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out).as_posix()}\n" for p in files]
+        (out / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+
+    def rebuild(self, request: Mapping[str, Any]) -> Handoff:
+        """Build the hand-off that a recorded ``frame`` call describes.
+
+        ``request`` is ``Handoff.request``, or the ``request.json`` of an
+        export read back with ``json.load``. This calls ``frame`` with the
+        columns, start, end, interval, UTC offset, longest gap and
+        climatology choice it records. On the same stored data it returns
+        the same hand-off, so a reader can open an exported folder and
+        repeat the result in two lines::
+
+            with PointSeries(folder, SiteRegistry.from_yaml(folder / "sites.yaml")) as ps:
+                h = ps.rebuild(json.loads((folder / "request.json").read_text()))
+
+        The session needs the adapters the columns came from, as ``frame``
+        does: built-in adapters are found by name, and any other, such as a
+        ``FileAdapter``, is passed to ``PointSeries`` as it was for
+        ``fetch``.
+
+        Raises:
+            ValueError: If a key is missing or a value cannot be read, such
+                as a duration that ``parse_duration`` refuses.
+            Anything ``frame`` raises.
+        """
+        keys = ("columns", "start", "end", "interval", "utc_offset", "max_gap", "climatology")
+        missing = [k for k in keys if k not in request]
+        if missing:
+            raise ValueError(f"recorded request lacks {', '.join(missing)}")
+        columns = request["columns"]
+        if not isinstance(columns, list | tuple) or not all(
+            isinstance(c, list | tuple) and len(c) == 3 and all(isinstance(part, str) for part in c) for c in columns
+        ):
+            raise ValueError(f"columns must be [dataset, site, variable] lists, not {columns!r}")
+        climatology = request["climatology"]
+        if not isinstance(climatology, bool):
+            raise ValueError(f"climatology must be true or false, not {climatology!r}")
+        max_gap = request["max_gap"]
+        return self.frame(
+            [(c[0], c[1], c[2]) for c in columns],
+            request["start"],
+            request["end"],
+            interval=parse_duration(request["interval"]),
+            utc_offset=parse_offset(request["utc_offset"]),
+            max_gap=None if max_gap is None else parse_duration(max_gap),
+            climatology=climatology,
+        )
 
     def close(self) -> None:
         """Close the HTTP client if this session created it. Safe to call twice."""

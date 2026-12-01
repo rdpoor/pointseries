@@ -41,6 +41,7 @@ TIME_UNIT = "us"
 
 _MAX_OFFSET = timedelta(hours=14)
 _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_OFFSET = re.compile(r"([+-])([0-9]{2}):([0-5][0-9])")
 _DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?\Z")
 _EPOCH = pd.Timestamp("1970-01-01", tz="UTC")
 
@@ -253,6 +254,28 @@ def iso_offset(value: timedelta) -> str:
     sign = "-" if minutes < 0 else "+"
     hours, mins = divmod(abs(minutes), 60)
     return f"{sign}{hours:02d}:{mins:02d}"
+
+
+def parse_offset(text: str) -> timedelta:
+    """Read a UTC offset written as ``iso_offset`` writes it.
+
+    ``"+06:00"`` is six hours, ``"-03:30"`` minus three and a half hours.
+    The sign and both two-digit fields are required.
+    ``parse_offset(iso_offset(o)) == o``.
+
+    Raises:
+        ValueError: For any other text, or an offset outside -14 to +14
+            hours.
+    """
+    match = _OFFSET.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        raise ValueError(f"cannot read UTC offset {text!r}; write it as '+06:00' or '-03:30'")
+    sign, hours, minutes = match.groups()
+    value = timedelta(hours=int(hours), minutes=int(minutes)) * (-1 if sign == "-" else 1)
+    problem = _check_offset(value)
+    if problem:
+        raise ValueError(problem)
+    return value
 
 
 def iso_duration(value: timedelta) -> str:

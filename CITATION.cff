@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: >-
+  If you use pointseries in published work, please cite it as below, and cite
+  each data source listed in the sources.md file of your export.
+type: software
+title: "pointseries: fetch, clean, cache and normalize point time series, with provenance"
+authors:
+  - family-names: Poor
+    given-names: R. D.
+version: 0.1.0
+repository-code: "https://github.com/rdpoor/pointseries"
+abstract: >-
+  A domain-free Python framework that fetches point time series from APIs and
+  files, keeps the raw responses with their SHA-256, puts each series on a
+  regular grid in UTC with quality flags, and hands off model-ready tables
+  with a manifest recording every source, licence and processing step.
+keywords:
+  - time series
+  - provenance
+  - reproducibility
+  - data cleaning
+  - energy modelling

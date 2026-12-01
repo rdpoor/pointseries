@@ -43,6 +43,15 @@ class TestFacts:
         assert om.licence.commercial_use is False
         assert om.licence.attribution == "Weather data by Open-Meteo.com"
 
+    def test_citation(self, om):
+        lines = om.licence.citation.splitlines()
+        assert len(lines) == 4
+        assert lines[0].startswith("Zippenfenig, P. (2023). Open-Meteo.com Weather API")
+        assert "https://doi.org/10.5281/ZENODO.7970649" in lines[0]
+        assert "https://doi.org/10.24381/cds.adbb2d47" in lines[1] and lines[1].startswith("Hersbach, H.")
+        assert "https://doi.org/10.24381/CDS.E2161BAC" in lines[2]
+        assert "Copernicus Climate Change Service" in lines[3]
+
     def test_limits(self, om):
         assert set(om.rate_limits) == {
             Window(600, timedelta(minutes=1)),

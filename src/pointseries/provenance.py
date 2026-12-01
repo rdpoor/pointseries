@@ -70,12 +70,16 @@ class Licence:
         attribution: Text the licence asks users to show, such as
             ``"Weather data by Open-Meteo.com"``.
         commercial_use: ``True`` only if the terms allow paid work.
+        citation: The references the source asks a publication to cite,
+            one per line, with DOIs where the source gives them. Empty if
+            none is known.
     """
 
     name: str
     url: str
     attribution: str
     commercial_use: bool
+    citation: str = ""
 
 
 @dataclass(frozen=True)
@@ -279,7 +283,8 @@ def derive(
     any parent is synthetic. Its licence is the most restrictive of the
     parents': ``commercial_use`` only if every parent allows it, ``name``,
     ``url`` and ``attribution`` joined with ``"; "`` from the distinct
-    values in first-seen order. ``adapter_version`` and
+    values in first-seen order, and ``citation`` the distinct citation
+    lines of every parent, in first-seen order, one per line. ``adapter_version`` and
     ``pointseries_version`` are ``framework_revision()``, and
     ``created_at`` is now.
 
@@ -295,6 +300,7 @@ def derive(
         url="; ".join(dict.fromkeys(lic.url for lic in licences)),
         attribution="; ".join(dict.fromkeys(lic.attribution for lic in licences)),
         commercial_use=all(lic.commercial_use for lic in licences),
+        citation="\n".join(_citation_lines(licences)),
     )
     return Manifest(
         dataset_id=dataset_id,
@@ -340,6 +346,22 @@ def attributions(manifests: Iterable[Manifest]) -> list[str]:
     Ready to paste under a figure.
     """
     return list(dict.fromkeys(m.licence.attribution for m in manifests))
+
+
+def citations(manifests: Iterable[Manifest]) -> list[str]:
+    """Return the distinct references to cite, one per entry, in first-seen order.
+
+    Each licence's ``citation`` is split into lines; blank lines and
+    surrounding spaces are dropped. Ready for a reference list or a
+    data-availability statement.
+    """
+    return _citation_lines(m.licence for m in manifests)
+
+
+def _citation_lines(licences: Iterable[Licence]) -> list[str]:
+    """Distinct, stripped, non-blank citation lines in first-seen order."""
+    lines = (line.strip() for lic in licences for line in lic.citation.splitlines())
+    return list(dict.fromkeys(line for line in lines if line))
 
 
 def provenance_table(manifests: Iterable[Manifest]) -> pd.DataFrame:

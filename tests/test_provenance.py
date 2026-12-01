@@ -18,6 +18,7 @@ from pointseries.provenance import (
     Step,
     attributions,
     check_licences,
+    citations,
     derive,
     framework_revision,
     provenance_table,
@@ -140,6 +141,13 @@ class TestDerive:
         assert m.licence.name == "CC BY 4.0; CC BY-NC 4.0"
         assert m.licence.attribution == "Data by Example; Data by Other; Data by Third"
 
+    def test_citations_combined(self):
+        a = replace(OPEN_LICENCE, citation="Ref A\nRef B")
+        b = replace(NC_LICENCE, citation="Ref B\n\nRef C ")
+        m = derive([make_manifest(licence=a), make_manifest(licence=b)],
+                   dataset_id="d", site="gelephu", variable="v", unit="degC", step=Step("s"))
+        assert m.licence.citation == "Ref A\nRef B\nRef C"
+
     def test_empty_parents(self):
         with pytest.raises(ValueError):
             derive([], dataset_id="d", site="gelephu", variable="v", unit="degC", step=Step("s"))
@@ -175,6 +183,26 @@ class TestLicences:
 
     def test_warning_class(self):
         assert issubclass(LicenceWarning, UserWarning)
+
+    def test_citation_defaults_to_empty(self):
+        assert Licence("x", "https://example.org", "y", True).citation == ""
+
+    def test_citation_survives_json(self):
+        lic = replace(OPEN_LICENCE, citation="Ref A (2023). https://doi.org/10.1/x\nRef B")
+        m = make_manifest(licence=lic)
+        assert Manifest.from_json(m.to_json()).licence.citation == lic.citation
+
+    def test_manifest_without_citation_reads(self):
+        doc = json.loads(make_manifest().to_json())
+        del doc["licence"]["citation"]
+        assert Manifest.from_json(json.dumps(doc)).licence.citation == ""
+
+    def test_citations(self):
+        a = replace(OPEN_LICENCE, citation="Ref A\n  Ref B  \n")
+        b = replace(NC_LICENCE, citation="Ref B\n\nRef C")
+        ms = [make_manifest(licence=a), make_manifest(), make_manifest(licence=b)]
+        assert citations(ms) == ["Ref A", "Ref B", "Ref C"]
+        assert citations([make_manifest()]) == []
 
     def test_attributions(self):
         ms = [make_manifest(licence=NC_LICENCE), make_manifest(), make_manifest(licence=NC_LICENCE)]
