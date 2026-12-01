@@ -1,0 +1,475 @@
+from __future__ import annotations
+
+import json
+import shutil
+import warnings
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+import httpx
+import numpy as np
+import pandas as pd
+import pytest
+
+from pointseries import FetchReport, Handoff, LicenceWarning, PointSeries, SiteRegistry, provenance_table
+from pointseries.adapters import AdapterError
+from pointseries.adapters.open_meteo import OpenMeteoArchive
+from pointseries.cache import RawCache, request_key
+from pointseries.http import FetchError, HttpClient
+from pointseries.ratelimit import WaitTooLong, Window
+from pointseries.sites import SiteError
+from pointseries.timeconv import TimeConventionError
+from pointseries.variables import Kind, Variable
+from tests.adapters.dummy import URL, DummyAdapter
+from tests.helpers import GELEPHU, NC_LICENCE, THIMPHU, grid, qualities, times, ts, values
+
+DAY = timedelta(days=1)
+H = timedelta(hours=1)
+TEMP_COL = ("dummy", "gelephu", "temp_2m")
+GHI_COL = ("dummy", "gelephu", "ghi")
+
+
+class DailyDummy(DummyAdapter):
+    name = "dummy_daily"
+    max_span = DAY
+
+
+class RevisedDummy(DummyAdapter):
+    name = "dummy_revised"
+    provisional_age = timedelta(days=90)
+
+
+class LimitedDummy(DummyAdapter):
+    name = "dummy_limited"
+    max_span = DAY
+    rate_limits = (Window(1, DAY),)
+
+
+class NcDummy(DummyAdapter):
+    name = "dummy_nc"
+    licence = NC_LICENCE
+
+
+@dataclass
+class Server:
+    """Plays the dummy endpoint. Each knob changes what it returns."""
+
+    nulls: dict[str, set[str]] = field(default_factory=dict)     # variable -> {"2024-01-01T05:00"}
+    omit: set[str] = field(default_factory=set)                   # timestamps left out of the body
+    override: dict[tuple[str, str], float] = field(default_factory=dict)
+    fail_starts: set[str] = field(default_factory=set)            # request starts answered with 404
+    calls: list[dict[str, str]] = field(default_factory=list)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        assert str(request.url).startswith(URL)
+        params = dict(request.url.params)
+        self.calls.append(params)
+        start = pd.Timestamp(params["start"])
+        if start.strftime("%Y-%m-%d") in self.fail_starts:
+            return httpx.Response(404)
+        times_ = pd.date_range(start, pd.Timestamp(params["end"]), freq="1h", inclusive="left")
+        keys = [t.strftime("%Y-%m-%dT%H:%M") for t in times_]
+        keep = [k for k in keys if k not in self.omit]
+        doc: dict[str, list] = {"time": [k + "Z" for k in keep]}
+        for var in params["variables"].split(","):
+            col = []
+            for k in keep:
+                hour = int(k[11:13])
+                if k in self.nulls.get(var, set()):
+                    col.append(None)
+                elif (var, k) in self.override:
+                    col.append(self.override[(var, k)])
+                elif var == "temp_2m":
+                    col.append(20.0 + hour % 5)
+                else:
+                    col.append(100.0 * (hour % 10))
+            doc[var] = col
+        return httpx.Response(200, content=json.dumps(doc).encode())
+
+
+class Clock:
+    def __init__(self, now: str = "2026-12-01"):
+        self.now = ts(now)
+
+    def __call__(self) -> pd.Timestamp:
+        return self.now
+
+
+@pytest.fixture
+def server():
+    return Server()
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def make(tmp_path, server, clock):
+    opened: list[PointSeries] = []
+
+    def _make(*adapters, commercial=False, root=None):
+        http = HttpClient(transport=httpx.MockTransport(server), sleep=lambda s: None)
+        ps = PointSeries(
+            root or tmp_path / "data",
+            SiteRegistry([GELEPHU, THIMPHU]),
+            adapters=adapters or (DummyAdapter(),),
+            commercial=commercial,
+            http=http,
+            clock=clock,
+        )
+        opened.append(ps)
+        return ps
+
+    yield _make
+    for ps in opened:
+        ps.close()
+
+
+def day_rows(ps, var="temp_2m", dataset="dummy"):
+    return ps.series(dataset, "gelephu", var)
+
+
+class TestFetchReport:
+    def test_ok(self):
+        assert FetchReport("dummy", "gelephu").ok is True
+        r = FetchReport("dummy", "gelephu", failed=[(None, FetchError("u", 404, 1, "HTTP 404"))])  # type: ignore[list-item]
+        assert r.ok is False
+
+
+class TestSession:
+    def test_catalogue_includes_builtins(self, make):
+        ps = make()
+        names = ps.catalogue.names()
+        assert {"temp_2m", "ghi", "dni", "precipitation"} <= set(names)
+
+    def test_adapter_lookup(self, make):
+        mine = DummyAdapter()
+        ps = make(mine)
+        assert ps.adapter("dummy") is mine
+        om = ps.adapter("open_meteo_archive")
+        assert isinstance(om, OpenMeteoArchive)
+        assert ps.adapter("open_meteo_archive") is om
+        with pytest.raises(AdapterError):
+            ps.adapter("nope")
+
+    def test_duplicate_adapter_names(self, make):
+        with pytest.raises(ValueError):
+            make(DummyAdapter(), DummyAdapter())
+
+    def test_conflicting_variable(self, make):
+        class Kelvin(DummyAdapter):
+            name = "dummy_kelvin"
+            variables = (Variable("temp_2m", "K", Kind.INSTANTANEOUS),)
+
+        with pytest.raises(ValueError):
+            make(Kelvin())
+
+    def test_creates_root(self, make, tmp_path):
+        make(root=tmp_path / "new" / "root")
+        assert (tmp_path / "new" / "root").is_dir()
+
+    def test_close_twice_and_context(self, make):
+        ps = make()
+        ps.close()
+        ps.close()
+        with make() as inside:
+            assert isinstance(inside, PointSeries)
+
+    def test_passed_client_left_open(self, tmp_path, server, clock):
+        http = HttpClient(transport=httpx.MockTransport(server), sleep=lambda s: None)
+        with PointSeries(tmp_path, SiteRegistry([GELEPHU]), adapters=[DummyAdapter()], http=http, clock=clock):
+            pass
+        params = {"site": "gelephu", "variables": "ghi", "start": "2024-01-01T00:00:00+00:00", "end": "2024-01-01T01:00:00+00:00"}
+        assert http.get(URL, params=params)
+        http.close()
+
+
+class TestFetch:
+    def test_stores_series(self, make, server):
+        ps = make()
+        report = ps.fetch("dummy", "gelephu", ["temp_2m", "ghi"], "2024-01-01", "2024-01-02")
+        assert (report.dataset_id, report.site) == ("dummy", "gelephu")
+        assert (report.requests, report.fetched, report.from_cache) == (1, 1, 0)
+        assert report.failed == [] and report.ok
+        assert report.rows_written == 48
+        assert len(server.calls) == 1
+        temp = day_rows(ps)
+        assert times(temp) == list(grid("2024-01-01", 24))
+        assert values(temp)[:6] == [20.0, 21.0, 22.0, 23.0, 24.0, 20.0]
+        assert set(qualities(temp)) == {"ok"}
+        assert values(day_rows(ps, "ghi"))[:3] == [0.0, 100.0, 200.0]
+
+    def test_manifest(self, make):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m", "ghi"], "2024-01-01", "2024-01-02")
+        m = ps.manifest("dummy", "gelephu", "temp_2m")
+        assert (m.dataset_id, m.site, m.variable, m.unit) == ("dummy", "gelephu", "temp_2m", "degC")
+        assert (m.adapter, m.adapter_version) == ("dummy", "1")
+        assert m.licence == DummyAdapter.licence
+        assert len(m.raw) == 1
+        req = ps.adapter("dummy").plan(GELEPHU, ("ghi", "temp_2m"), ts("2024-01-01"), ts("2024-01-02"))[0]
+        assert m.raw[0].key == request_key("dummy", ps.adapter("dummy").request_description(req))
+        assert [s.name for s in m.steps] == ["regularize", "check_range", "check_step_change"]
+        # ghi defines no step-change limit, so that check does not run for it.
+        assert [s.name for s in ps.manifest("dummy", "gelephu", "ghi").steps] == ["regularize", "check_range"]
+        assert ps.manifest("dummy", "gelephu", "dni") is None
+
+    def test_second_fetch_does_nothing(self, make, server):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        again = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert (again.requests, again.fetched, again.from_cache, again.rows_written) == (0, 0, 0, 0)
+        assert len(server.calls) == 1
+
+    def test_fetches_only_what_is_missing(self, make, server):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        report = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-03")
+        assert report.requests == 1 and report.rows_written == 24
+        assert pd.Timestamp(server.calls[-1]["start"]) == ts("2024-01-02")
+        assert len(day_rows(ps)) == 48
+
+    def test_steps_read_as_history(self, make):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-03", "2024-01-04")
+        m = ps.manifest("dummy", "gelephu", "temp_2m")
+        assert [s.name for s in m.steps] == ["regularize", "check_range", "check_step_change"] * 2
+        assert len(m.raw) == 2
+
+    def test_hole_between_fetches_is_not_marked_missing(self, make):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-03", "2024-01-04")
+        assert len(day_rows(ps)) == 48
+        report = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert report.requests == 1
+
+    def test_raw_cache_is_reused(self, make, server, tmp_path):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        ps.close()
+        shutil.rmtree(tmp_path / "data" / "clean")
+        ps2 = make()
+        report = ps2.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert (report.requests, report.from_cache, report.fetched) == (1, 1, 0)
+        assert len(server.calls) == 1
+        assert len(day_rows(ps2)) == 24
+
+    def test_skipped_hours_stored_as_missing(self, make, server):
+        server.omit = {"2024-01-01T00:00", "2024-01-01T05:00", "2024-01-01T23:00"}
+        server.nulls = {"temp_2m": {"2024-01-01T10:00"}}
+        ps = make()
+        report = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        temp = day_rows(ps)
+        assert times(temp) == list(grid("2024-01-01", 24))
+        missing = [t.hour for t, q in zip(times(temp), qualities(temp)) if q == "missing"]
+        assert missing == [0, 5, 10, 23]
+        assert report.rows_written == 24
+        assert ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02").requests == 0
+
+    def test_checks_flag_and_keep_values(self, make, server):
+        server.override = {("temp_2m", "2024-01-01T03:00"): 99.0}
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        temp = day_rows(ps)
+        assert values(temp)[3] == 99.0
+        assert qualities(temp)[3] == "suspect_step"   # out of range too; the worse flag wins
+        assert qualities(temp)[4] == "suspect_step"   # jumps back down
+        steps = {s.name: s.changed for s in ps.manifest("dummy", "gelephu", "temp_2m").steps}
+        assert steps["check_range"] == 1
+
+    def test_failed_request_recorded(self, make, server):
+        server.fail_starts = {"2024-01-02"}
+        ps = make(DailyDummy())
+        report = ps.fetch("dummy_daily", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert (report.requests, report.fetched) == (3, 2)
+        assert len(report.failed) == 1 and not report.ok
+        req, err = report.failed[0]
+        assert req.start == ts("2024-01-02") and isinstance(err, FetchError)
+        assert len(day_rows(ps, dataset="dummy_daily")) == 48
+        server.fail_starts = set()
+        retry = ps.fetch("dummy_daily", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert retry.requests == 1 and retry.ok
+
+    def test_wait_too_long_stops_the_run(self, make, server):
+        ps = make(LimitedDummy())
+        report = ps.fetch("dummy_limited", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert report.requests == 3 and report.fetched == 1
+        assert len(report.failed) == 2
+        errors = [e for _, e in report.failed]
+        assert all(isinstance(e, WaitTooLong) for e in errors)
+        assert errors[0] is errors[1]
+        assert len(server.calls) == 1
+        assert len(day_rows(ps, dataset="dummy_limited")) == 24
+
+    def test_provisional_vintage_and_refresh(self, make, server, clock, tmp_path):
+        clock.now = ts("2024-01-10")
+        ps = make(RevisedDummy())
+        ps.fetch("dummy_revised", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        cache = RawCache(tmp_path / "data")
+        assert [r.vintage for r in cache.records("dummy_revised")] == [date(2024, 1, 10)]
+
+        clock.now = ts("2024-01-11")
+        plain = ps.fetch("dummy_revised", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert plain.requests == 0
+
+        fresh = ps.fetch("dummy_revised", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02", refresh=True)
+        assert (fresh.requests, fresh.fetched) == (1, 1)
+        assert fresh.rows_written == 0  # same values came back
+        assert sorted(r.vintage for r in cache.records("dummy_revised")) == [date(2024, 1, 10), date(2024, 1, 11)]
+        assert len(ps.manifest("dummy_revised", "gelephu", "temp_2m").raw) == 2
+
+    def test_settled_data_has_no_vintage(self, make, tmp_path):
+        ps = make(RevisedDummy())  # clock at 2026-12-01
+        ps.fetch("dummy_revised", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert [r.vintage for r in RawCache(tmp_path / "data").records("dummy_revised")] == [None]
+
+    def test_other_site(self, make, server):
+        ps = make()
+        ps.fetch("dummy", "thimphu", ["ghi"], "2024-01-01", "2024-01-02")
+        assert server.calls[0]["site"] == "thimphu"
+        assert len(ps.series("dummy", "thimphu", "ghi")) == 24
+
+    def test_series_range(self, make):
+        ps = make()
+        ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        part = ps.series("dummy", "gelephu", "temp_2m", "2024-01-01T06:00Z", "2024-01-01T09:00Z")
+        assert times(part) == list(grid("2024-01-01 06:00", 3))
+
+    def test_unknown_site(self, make):
+        with pytest.raises(SiteError):
+            make().fetch("dummy", "paro", ["temp_2m"], "2024-01-01", "2024-01-02")
+
+    def test_unknown_dataset(self, make):
+        with pytest.raises(AdapterError):
+            make().fetch("nope", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+
+    def test_unknown_variable(self, make):
+        with pytest.raises(AdapterError):
+            make().fetch("dummy", "gelephu", ["dni"], "2024-01-01", "2024-01-02")
+
+    def test_ambiguous_time(self, make):
+        with pytest.raises(TimeConventionError):
+            make().fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01T05:00", "2024-01-02")
+
+    def test_start_not_before_end(self, make):
+        with pytest.raises(ValueError):
+            make().fetch("dummy", "gelephu", ["temp_2m"], "2024-01-02", "2024-01-02")
+
+
+@pytest.fixture
+def stocked(make, server):
+    server.nulls = {"temp_2m": {"2024-01-01T05:00", "2024-01-01T06:00"}}
+    ps = make()
+    ps.fetch("dummy", "gelephu", ["temp_2m", "ghi"], "2024-01-01", "2024-01-03")
+    return ps
+
+
+class TestFrame:
+    def test_shape(self, stocked):
+        h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
+        assert isinstance(h, Handoff)
+        assert list(h.frame.index) == list(grid("2024-01-01", 48))
+        assert str(h.frame.index.tz) == "UTC"
+        assert list(h.frame.columns.names) == ["site", "variable", "dataset_id"]
+        assert list(h.frame.columns) == [("gelephu", "temp_2m", "dummy"), ("gelephu", "ghi", "dummy")]
+        assert h.quality.shape == h.frame.shape
+        assert list(h.quality.columns) == list(h.frame.columns)
+        assert list(h.completeness.index) == list(h.frame.columns)
+        assert list(h.completeness.columns) == ["ok", "suspect", "filled", "climatology", "missing"]
+        assert np.allclose(h.completeness.sum(axis=1), 1.0)
+        assert len(h.manifests) == 2 and h.warnings == []
+
+    def test_fills_short_gaps_but_store_stays_unfilled(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03")
+        col = ("gelephu", "temp_2m", "dummy")
+        # 04:00 is 24.0 and 07:00 is 22.0, so 05:00 and 06:00 fill to 23.333 and 22.667.
+        assert h.frame[col].iloc[5] == pytest.approx(24.0 - 2.0 / 3.0)
+        assert h.frame[col].iloc[6] == pytest.approx(24.0 - 4.0 / 3.0)
+        assert list(h.quality[col].iloc[4:8]) == ["ok", "filled", "filled", "ok"]
+        assert h.completeness.loc[col, "filled"] == pytest.approx(2 / 48)
+        assert qualities(stocked.series(*TEMP_COL))[5] == "missing"
+
+    def test_max_gap_override(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03", max_gap=H)
+        col = ("gelephu", "temp_2m", "dummy")
+        assert list(h.quality[col].iloc[5:7]) == ["missing", "missing"]
+        assert np.isnan(h.frame[col].iloc[5])
+
+    def test_manifest_steps(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03")
+        stored = stocked.manifest(*TEMP_COL)
+        m = h.manifests[0]
+        assert m.steps[: len(stored.steps)] == stored.steps
+        assert [s.name for s in m.steps[len(stored.steps):]] == ["regularize", "fill_gaps"]
+        assert m.raw == stored.raw
+
+    def test_climatology_step(self, stocked):
+        h = stocked.frame([TEMP_COL], "2024-01-01", "2024-01-03", climatology=True)
+        assert [s.name for s in h.manifests[0].steps][-3:] == ["regularize", "fill_gaps", "fill_climatology"]
+
+    def test_unfetched_range_is_missing(self, stocked):
+        h = stocked.frame([GHI_COL], "2024-01-01", "2024-01-04")
+        col = ("gelephu", "ghi", "dummy")
+        assert len(h.frame) == 72
+        assert h.frame[col].iloc[48:].isna().all()
+        assert set(h.quality[col].iloc[48:]) == {"missing"}
+        assert h.completeness.loc[col, "missing"] == pytest.approx(1 / 3)
+
+    def test_resample_daily(self, stocked):
+        h = stocked.frame([GHI_COL, TEMP_COL], "2024-01-01", "2024-01-03", interval=DAY)
+        assert list(h.frame.index) == [ts("2024-01-01"), ts("2024-01-02")]
+        ghi = h.frame[("gelephu", "ghi", "dummy")]
+        assert list(ghi) == [pytest.approx(400.0), pytest.approx(400.0)]
+        temp = h.frame[("gelephu", "temp_2m", "dummy")]
+        assert list(temp) == [20.0, 20.0]  # instantaneous: the value at midnight
+        assert h.manifests[0].steps[-1].name == "resample"
+        assert h.manifests[0].steps[-1].params == {"from": "PT1H", "to": "P1D", "kind": "mean"}
+
+    def test_provenance_and_attributions(self, stocked):
+        h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
+        pd.testing.assert_frame_equal(h.provenance(), provenance_table(h.manifests))
+        assert h.attributions() == ["Data by Example"]
+
+    def test_commercial_warns_and_records(self, make):
+        ps = make(NcDummy(), commercial=True)
+        ps.fetch("dummy_nc", "gelephu", ["ghi"], "2024-01-01", "2024-01-02")
+        with pytest.warns(LicenceWarning):
+            h = ps.frame([("dummy_nc", "gelephu", "ghi")], "2024-01-01", "2024-01-02")
+        assert len(h.warnings) == 1
+        last = h.manifests[0].steps[-1]
+        assert last.name == "licence_check" and last.note == h.warnings[0]
+
+    def test_non_commercial_is_quiet(self, make):
+        ps = make(NcDummy())
+        ps.fetch("dummy_nc", "gelephu", ["ghi"], "2024-01-01", "2024-01-02")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LicenceWarning)
+            h = ps.frame([("dummy_nc", "gelephu", "ghi")], "2024-01-01", "2024-01-02")
+        assert h.warnings == []
+        assert "licence_check" not in [s.name for s in h.manifests[0].steps]
+
+    def test_never_downloads(self, stocked, server):
+        before = len(server.calls)
+        stocked.frame([TEMP_COL], "2024-01-01", "2024-01-05")
+        assert len(server.calls) == before
+
+    @pytest.mark.parametrize(
+        "columns, start, end",
+        [
+            ([], "2024-01-01", "2024-01-02"),
+            ([TEMP_COL, TEMP_COL], "2024-01-01", "2024-01-02"),
+            ([TEMP_COL], "2024-01-02", "2024-01-01"),
+            ([TEMP_COL], "2024-01-01T00:30Z", "2024-01-02"),
+        ],
+    )
+    def test_value_errors(self, stocked, columns, start, end):
+        with pytest.raises(ValueError):
+            stocked.frame(columns, start, end)
+
+    def test_unknown_series(self, stocked):
+        with pytest.raises(KeyError):
+            stocked.frame([("dummy", "gelephu", "dni")], "2024-01-01", "2024-01-02")

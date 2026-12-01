@@ -1,0 +1,18 @@
+# Environments and secrets
+.venv/
+.env
+.env.*
+
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.egg-info/
+
+# Project data written by pointseries runs
+data/
