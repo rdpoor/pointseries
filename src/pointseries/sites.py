@@ -22,10 +22,16 @@ The package itself ships no sites.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+_NAME = re.compile(r"[a-z][a-z0-9_-]*\Z")
 
 
 class SiteError(ValueError):
@@ -63,6 +69,20 @@ class Site:
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""
+        if not isinstance(self.name, str) or not _NAME.match(self.name):
+            raise SiteError(
+                f"invalid site name {self.name!r}: use lower case letters, digits, "
+                "'_' and '-', starting with a letter"
+            )
+        if not -90.0 <= self.latitude <= 90.0:
+            raise SiteError(f"site {self.name!r}: latitude {self.latitude} is outside -90..90")
+        if not -180.0 <= self.longitude <= 180.0:
+            raise SiteError(f"site {self.name!r}: longitude {self.longitude} is outside -180..180")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+            raise SiteError(f"site {self.name!r}: unknown timezone {self.timezone!r}") from exc
+        object.__setattr__(self, "tags", tuple(self.tags))
 
 
 class SiteRegistry:
@@ -77,7 +97,11 @@ class SiteRegistry:
         Raises:
             SiteError: If two sites share a name.
         """
-        raise NotImplementedError
+        self._sites: dict[str, Site] = {}
+        for site in sites:
+            if site.name in self._sites:
+                raise SiteError(f"duplicate site name {site.name!r}")
+            self._sites[site.name] = site
 
     @classmethod
     def from_dicts(cls, items: Iterable[Mapping[str, Any]]) -> SiteRegistry:
@@ -87,7 +111,22 @@ class SiteRegistry:
         keys raise ``SiteError`` so that a misspelled ``latitdue`` cannot
         slip through.
         """
-        raise NotImplementedError
+        allowed = {f.name for f in fields(Site)}
+        sites = []
+        for index, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                raise SiteError(f"site entry {index} is not a mapping: {item!r}")
+            unknown = sorted(set(item) - allowed)
+            if unknown:
+                raise SiteError(f"site entry {index}: unknown keys {unknown}; allowed {sorted(allowed)}")
+            kwargs = dict(item)
+            if "tags" in kwargs and kwargs["tags"] is not None:
+                kwargs["tags"] = tuple(kwargs["tags"])
+            try:
+                sites.append(Site(**kwargs))
+            except TypeError as exc:
+                raise SiteError(f"site entry {index}: {exc}") from exc
+        return cls(sites)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> SiteRegistry:
@@ -97,7 +136,13 @@ class SiteRegistry:
             SiteError: If the file is not a YAML list of mappings, or any
                 entry is invalid as ``from_dicts`` describes.
         """
-        raise NotImplementedError
+        try:
+            data = yaml.safe_load(Path(path).read_text())
+        except yaml.YAMLError as exc:
+            raise SiteError(f"{path}: not valid YAML: {exc}") from exc
+        if not isinstance(data, list):
+            raise SiteError(f"{path}: expected a YAML list of site mappings")
+        return cls.from_dicts(data)
 
     def get(self, name: str) -> Site:
         """Return the site with this name.
@@ -106,24 +151,27 @@ class SiteRegistry:
             SiteError: If no site has this name. The message lists the
                 known names.
         """
-        raise NotImplementedError
+        try:
+            return self._sites[name]
+        except KeyError:
+            raise SiteError(f"unknown site {name!r}; known sites: {self.names()}") from None
 
     def names(self) -> list[str]:
         """Return site names in registry order."""
-        raise NotImplementedError
+        return list(self._sites)
 
     def with_tag(self, tag: str) -> list[Site]:
         """Return the sites carrying ``tag``, in registry order."""
-        raise NotImplementedError
+        return [site for site in self._sites.values() if tag in site.tags]
 
     def __contains__(self, name: object) -> bool:
         """True if a site has this name."""
-        raise NotImplementedError
+        return name in self._sites
 
     def __iter__(self) -> Iterator[Site]:
         """Yield sites in registry order."""
-        raise NotImplementedError
+        return iter(self._sites.values())
 
     def __len__(self) -> int:
         """Number of sites."""
-        raise NotImplementedError
+        return len(self._sites)

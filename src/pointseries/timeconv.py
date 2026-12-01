@@ -29,11 +29,48 @@ day and lines up with midnight again only every 7 days (96 intervals).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
 import pandas as pd
+
+TIME_UNIT = "us"
+"""Resolution of every stored timestamp: microseconds, pandas' own default."""
+
+_MAX_OFFSET = timedelta(hours=14)
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?\Z")
+_EPOCH = pd.Timestamp("1970-01-01", tz="UTC")
+
+
+def _check_offset(value: object) -> str | None:
+    """Return why ``value`` is not a valid UTC offset, or None if it is."""
+    if not isinstance(value, timedelta):
+        return f"utc_offset must be a timedelta, not {type(value).__name__}"
+    if value % timedelta(minutes=1):
+        return f"utc_offset {value} is not a whole number of minutes"
+    if abs(value) > _MAX_OFFSET:
+        return f"utc_offset {value} is outside -14 to +14 hours"
+    return None
+
+
+def _check_interval(interval: object) -> timedelta:
+    """Return ``interval`` as a timedelta, or raise ValueError if it is not positive."""
+    if isinstance(interval, pd.Timedelta):
+        interval = interval.to_pytimedelta()
+    if not isinstance(interval, timedelta) or interval <= timedelta(0):
+        raise ValueError(f"interval must be a positive timedelta, got {interval!r}")
+    return interval
+
+
+def _aware_utc(time: pd.Timestamp | datetime) -> pd.Timestamp:
+    """Return ``time`` as a UTC Timestamp, or raise ValueError if it is naive."""
+    time = pd.Timestamp(time)
+    if time.tz is None:
+        raise ValueError(f"time {time} has no time zone; grid times must be timezone-aware")
+    return time.tz_convert("UTC")
 
 
 class TimeConventionError(ValueError):
@@ -73,6 +110,13 @@ class TimeConvention:
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""
+        problem = _check_offset(self.utc_offset)
+        if problem:
+            raise TimeConventionError(problem)
+        try:
+            object.__setattr__(self, "label", Label(self.label))
+        except ValueError as exc:
+            raise TimeConventionError(f"unknown label {self.label!r}") from exc
 
     def to_utc_start(self, times: pd.DatetimeIndex | pd.Series, interval: timedelta) -> pd.DatetimeIndex:
         """Convert source timestamps to canonical UTC timestamps.
@@ -92,7 +136,18 @@ class TimeConvention:
         Raises:
             TimeConventionError: If ``interval`` is not positive.
         """
-        raise NotImplementedError
+        try:
+            interval = _check_interval(interval)
+        except ValueError as exc:
+            raise TimeConventionError(str(exc)) from exc
+        index = pd.DatetimeIndex(times)
+        if index.tz is None:
+            index = (index - self.utc_offset).tz_localize("UTC")
+        else:
+            index = index.tz_convert("UTC")
+        if self.label is Label.END:
+            index = index - interval
+        return index.as_unit(TIME_UNIT)
 
 
 def parse_utc(value: str | datetime | pd.Timestamp, utc_offset: timedelta = timedelta(0)) -> pd.Timestamp:
@@ -115,7 +170,25 @@ def parse_utc(value: str | datetime | pd.Timestamp, utc_offset: timedelta = time
             string with a time of day but no offset. Guessing the zone of a
             naive time is how a whole dataset ends up six hours off.
     """
-    raise NotImplementedError
+    if isinstance(value, str):
+        text = value.strip()
+        if _DATE_ONLY.match(text):
+            problem = _check_offset(utc_offset)
+            if problem:
+                raise TimeConventionError(problem)
+            return (pd.Timestamp(text) - utc_offset).tz_localize("UTC").as_unit(TIME_UNIT)
+        try:
+            stamp = pd.Timestamp(text)
+        except ValueError as exc:
+            raise TimeConventionError(f"cannot read {value!r} as a time") from exc
+    else:
+        stamp = pd.Timestamp(value)
+    if stamp.tz is None:
+        raise TimeConventionError(
+            f"{value!r} has a time of day but no time zone; give an offset such as "
+            "'+06:00' or 'Z', or a timezone-aware datetime"
+        )
+    return stamp.tz_convert("UTC").as_unit(TIME_UNIT)
 
 
 def on_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta = timedelta(0)) -> bool:
@@ -129,7 +202,7 @@ def on_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta = tim
     Raises:
         ValueError: If ``time`` is naive or ``interval`` is not positive.
     """
-    raise NotImplementedError
+    return floor_to_grid(time, interval, utc_offset) == _aware_utc(time)
 
 
 def floor_to_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta = timedelta(0)) -> pd.Timestamp:
@@ -141,7 +214,11 @@ def floor_to_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta
     Raises:
         ValueError: If ``time`` is naive or ``interval`` is not positive.
     """
-    raise NotImplementedError
+    interval = _check_interval(interval)
+    time = _aware_utc(time)
+    origin = _EPOCH - utc_offset
+    steps = (time - origin) // pd.Timedelta(interval)
+    return (origin + steps * pd.Timedelta(interval)).as_unit(TIME_UNIT)
 
 
 def ceil_to_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta = timedelta(0)) -> pd.Timestamp:
@@ -153,7 +230,10 @@ def ceil_to_grid(time: pd.Timestamp, interval: timedelta, utc_offset: timedelta 
     Raises:
         ValueError: If ``time`` is naive or ``interval`` is not positive.
     """
-    raise NotImplementedError
+    lower = floor_to_grid(time, interval, utc_offset)
+    if lower == _aware_utc(time):
+        return lower
+    return lower + pd.Timedelta(interval)
 
 
 def iso_offset(value: timedelta) -> str:
@@ -166,7 +246,13 @@ def iso_offset(value: timedelta) -> str:
         ValueError: If ``value`` is not a whole number of minutes or lies
             outside -14 to +14 hours.
     """
-    raise NotImplementedError
+    problem = _check_offset(value)
+    if problem:
+        raise ValueError(problem)
+    minutes = int(value.total_seconds()) // 60
+    sign = "-" if minutes < 0 else "+"
+    hours, mins = divmod(abs(minutes), 60)
+    return f"{sign}{hours:02d}:{mins:02d}"
 
 
 def iso_duration(value: timedelta) -> str:
@@ -180,7 +266,19 @@ def iso_duration(value: timedelta) -> str:
         ValueError: If ``value`` is negative or not a whole number of
             seconds.
     """
-    raise NotImplementedError
+    if value < timedelta(0):
+        raise ValueError(f"duration {value} is negative")
+    if value % timedelta(seconds=1):
+        raise ValueError(f"duration {value} is not a whole number of seconds")
+    days = value.days
+    rest = value.seconds
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    text = "P" + (f"{days}D" if days else "")
+    clock = "".join(f"{n}{u}" for n, u in ((hours, "H"), (minutes, "M"), (seconds, "S")) if n)
+    if clock:
+        text += "T" + clock
+    return text if text != "P" else "PT0S"
 
 
 def parse_duration(text: str) -> timedelta:
@@ -193,4 +291,10 @@ def parse_duration(text: str) -> timedelta:
         ValueError: For anything else, including years, months and weeks,
             whose length in seconds is not fixed.
     """
-    raise NotImplementedError
+    match = _DURATION.match(text) if isinstance(text, str) else None
+    if not match or text in ("P", "PT") or text.endswith("T"):
+        raise ValueError(
+            f"cannot read duration {text!r}; use days, hours, minutes and whole seconds, such as 'PT1H' or 'P1DT6H'"
+        )
+    days, hours, minutes, seconds = (int(part) if part else 0 for part in match.groups())
+    return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)

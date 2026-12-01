@@ -26,9 +26,14 @@ knows its interval (``Adapter.step_limits``).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+
+from pointseries import units
+
+_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 
 class VariableError(ValueError):
@@ -75,6 +80,27 @@ class Variable:
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""
+        if not isinstance(self.name, str) or not _NAME.match(self.name):
+            raise VariableError(
+                f"invalid variable name {self.name!r}: use lower case letters, digits "
+                "and '_', starting with a letter"
+            )
+        if not units.is_known(self.unit):
+            raise VariableError(
+                f"variable {self.name!r}: unknown unit {self.unit!r}; known units: {units.known_units()}"
+            )
+        try:
+            kind = Kind(self.kind)
+        except ValueError as exc:
+            raise VariableError(f"variable {self.name!r}: unknown kind {self.kind!r}") from exc
+        object.__setattr__(self, "kind", kind)
+        if self.valid_range is not None:
+            low, high = self.valid_range
+            if low > high:
+                raise VariableError(
+                    f"variable {self.name!r}: valid_range low {low} is above high {high}"
+                )
+            object.__setattr__(self, "valid_range", (float(low), float(high)))
 
 
 class VariableCatalogue:
@@ -82,7 +108,9 @@ class VariableCatalogue:
 
     def __init__(self, variables: Iterable[Variable] = ()) -> None:
         """Start a catalogue, registering each variable in turn."""
-        raise NotImplementedError
+        self._variables: dict[str, Variable] = {}
+        for variable in variables:
+            self.register(variable)
 
     def register(self, variable: Variable) -> None:
         """Add a variable.
@@ -94,7 +122,14 @@ class VariableCatalogue:
             VariableError: If a different definition already uses the name.
                 The message shows both definitions.
         """
-        raise NotImplementedError
+        existing = self._variables.get(variable.name)
+        if existing is None:
+            self._variables[variable.name] = variable
+        elif existing != variable:
+            raise VariableError(
+                f"variable {variable.name!r} is already defined differently: "
+                f"existing {existing!r}, new {variable!r}"
+            )
 
     def get(self, name: str) -> Variable:
         """Return the variable with this name.
@@ -102,20 +137,23 @@ class VariableCatalogue:
         Raises:
             VariableError: If the name is unknown.
         """
-        raise NotImplementedError
+        try:
+            return self._variables[name]
+        except KeyError:
+            raise VariableError(f"unknown variable {name!r}; known: {self.names()}") from None
 
     def names(self) -> list[str]:
         """Return all names, sorted."""
-        raise NotImplementedError
+        return sorted(self._variables)
 
     def __contains__(self, name: object) -> bool:
         """True if a variable has this name."""
-        raise NotImplementedError
+        return name in self._variables
 
     def __iter__(self) -> Iterator[Variable]:
         """Yield variables sorted by name."""
-        raise NotImplementedError
+        return (self._variables[name] for name in self.names())
 
     def __len__(self) -> int:
         """Number of variables."""
-        raise NotImplementedError
+        return len(self._variables)
