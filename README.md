@@ -305,8 +305,8 @@ Limits to state in a paper, or to keep in mind:
   `FileAdapter` cites whatever you declare.
 
 The code is under the MIT licence (`LICENSE`), which journals' code
-policies accept. Still open: the author entry in `CITATION.cff` needs the
-name as it should appear in citations, and an ORCID.
+policies accept. `CITATION.cff` can also carry the author's ORCID iD
+once there is one.
 
 ### Notebooks
 

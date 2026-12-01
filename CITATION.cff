@@ -6,7 +6,7 @@ type: software
 title: "pointseries: fetch, clean, cache and normalize point time series, with provenance"
 authors:
   - family-names: Poor
-    given-names: R. D.
+    given-names: Robert D.
 version: 0.1.0
 license: MIT
 doi: 10.5281/zenodo.24721719

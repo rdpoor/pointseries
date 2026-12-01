@@ -39,3 +39,10 @@ def test_doi_in_citation_and_readme():
     badge = f"[![DOI](https://zenodo.org/badge/DOI/{doi}.svg)](https://doi.org/{doi})"
     assert readme.splitlines()[2] == badge
     assert readme.count(f"https://doi.org/{doi}") >= 2
+
+
+def test_author_name_everywhere():
+    cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+    assert cff["authors"] == [{"family-names": "Poor", "given-names": "Robert D."}]
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["authors"] == [{"name": "Robert D. Poor"}]
