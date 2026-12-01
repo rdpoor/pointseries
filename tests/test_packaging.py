@@ -48,6 +48,18 @@ def test_doi_in_citation_and_readme():
 
 def test_author_name_everywhere():
     cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
-    assert cff["authors"] == [{"family-names": "Poor", "given-names": "Robert D."}]
+    assert cff["authors"] == [
+        {"family-names": "Poor", "given-names": "Robert D.", "orcid": "https://orcid.org/0009-0007-6434-8750"}
+    ]
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["authors"] == [{"name": "Robert D. Poor"}]
+
+
+def test_orcid_check_digit():
+    cff = yaml.safe_load((ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+    digits = cff["authors"][0]["orcid"].removeprefix("https://orcid.org/").replace("-", "")
+    total = 0
+    for d in digits[:-1]:
+        total = (total + int(d)) * 2
+    check = (12 - total % 11) % 11
+    assert digits[-1] == ("X" if check == 10 else str(check))
