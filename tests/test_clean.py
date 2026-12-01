@@ -20,7 +20,7 @@ from pointseries.clean import (
 )
 from pointseries.provenance import Step
 from pointseries.variables import Kind
-from tests.helpers import grid, make_frame, qualities, rows, times, ts, values
+from tests.helpers import BT, DAY, Q, grid, make_frame, qualities, rows, times, ts, values
 
 H = timedelta(hours=1)
 NAN = float("nan")
@@ -51,7 +51,7 @@ class TestRegularize:
         assert qualities(out) == ["ok", "ok", "missing", "missing", "ok"]
         assert set(out["site"]) == {"gelephu"} and set(out["unit"]) == {"degC"}
         assert set(out["variable"]) == {"temp_2m"} and set(out["dataset_id"]) == {"test"}
-        assert step == Step("regularize", {"interval": "PT1H"}, 2)
+        assert step == Step("regularize", {"interval": "PT1H", "utc_offset": "+00:00"}, 2)
 
     def test_sorts(self):
         t = pd.DatetimeIndex([ts("2024-01-01 02:00"), ts("2024-01-01 00:00"), ts("2024-01-01 01:00")])
@@ -79,6 +79,50 @@ class TestRegularize:
             regularize(f, H, start=ts("2024-01-01 05:00"), end=ts("2024-01-01 00:00"))
         with pytest.raises(ValueError):
             regularize(f, H, start=ts("2023-12-31 23:30"))
+
+    def test_fifteen_minute_series(self):
+        t = pd.DatetimeIndex([ts("2024-01-01 00:00"), ts("2024-01-01 00:45")])
+        out, step = regularize(make_frame(t, [1.0, 4.0]), Q)
+        assert times(out) == list(grid("2024-01-01", 4, "15min"))
+        assert qualities(out) == ["ok", "missing", "missing", "ok"]
+        assert step == Step("regularize", {"interval": "PT15M", "utc_offset": "+00:00"}, 2)
+
+    def test_daily_utc_series(self):
+        t = pd.DatetimeIndex([ts("2024-01-01"), ts("2024-01-03")])
+        out, _ = regularize(make_frame(t, [5.0, 7.0], variable="precipitation", unit="mm"), DAY)
+        assert times(out) == list(grid("2024-01-01", 3, "1D"))
+        assert values(out) == [5.0, None, 7.0]
+
+    def test_daily_series_of_local_days(self):
+        t = pd.DatetimeIndex([ts("2023-12-31 18:00"), ts("2024-01-02 18:00")])
+        f = make_frame(t, [5.0, 7.0], variable="precipitation", unit="mm")
+        out, step = regularize(f, DAY, utc_offset=BT)
+        assert times(out) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00"), ts("2024-01-02 18:00")]
+        assert qualities(out) == ["ok", "missing", "ok"]
+        assert step == Step("regularize", {"interval": "P1D", "utc_offset": "+06:00"}, 1)
+
+    def test_local_days_are_off_the_utc_grid(self):
+        f = make_frame(pd.DatetimeIndex([ts("2023-12-31 18:00")]), [5.0])
+        with pytest.raises(ValueError):
+            regularize(f, DAY)
+        g = make_frame(pd.DatetimeIndex([ts("2024-01-01 00:00")]), [5.0])
+        with pytest.raises(ValueError):
+            regularize(g, DAY, utc_offset=BT)
+
+    def test_span_on_the_local_clock(self):
+        f = make_frame(pd.DatetimeIndex([ts("2024-01-01 18:00")]), [5.0])
+        out, step = regularize(f, DAY, start=ts("2023-12-31 18:00"), end=ts("2024-01-02 18:00"), utc_offset=BT)
+        assert qualities(out) == ["missing", "ok"] and step.changed == 1
+        with pytest.raises(ValueError):
+            regularize(f, DAY, start=ts("2024-01-01 00:00"), end=ts("2024-01-02 18:00"), utc_offset=BT)
+
+    def test_hourly_series_at_a_quarter_past(self):
+        nepal = timedelta(hours=5, minutes=45)
+        t = pd.DatetimeIndex([ts("2024-01-01 00:15"), ts("2024-01-01 02:15")])
+        out, _ = regularize(make_frame(t, [1.0, 3.0]), H, utc_offset=nepal)
+        assert times(out) == [ts("2024-01-01 00:15"), ts("2024-01-01 01:15"), ts("2024-01-01 02:15")]
+        with pytest.raises(ValueError):
+            regularize(make_frame(t, [1.0, 3.0]), H)
 
     def test_identical_repeats_collapse(self):
         t = pd.DatetimeIndex([ts("2024-01-01 00:00"), ts("2024-01-01 01:00"), ts("2024-01-01 01:00")])
@@ -163,14 +207,19 @@ class TestCheckStepChange:
         out, step = check_step_change(f, 5.0, H)
         assert qualities(out) == ["ok", "ok"] and step.changed == 0
 
-    def test_scales_with_interval(self):
-        t = grid("2024-01-01", 3, "3h")
-        f = make_frame(t, [0.0, 15.0, 31.0])
-        out, _ = check_step_change(f, 5.0, timedelta(hours=3))
+    def test_limit_is_per_step_and_not_scaled(self):
+        daily = make_frame(grid("2024-01-01", 3, "1D"), [10.0, 15.0, 21.0])
+        out, step = check_step_change(daily, 5.0, DAY)
         assert qualities(out) == ["ok", "ok", "suspect_step"]
-        half = make_frame(grid("2024-01-01", 2, "30min"), [0.0, 3.0])
-        out, _ = check_step_change(half, 5.0, timedelta(minutes=30))
-        assert qualities(out) == ["ok", "suspect_step"]
+        assert step.params == {"max_change": 5.0, "interval": "P1D"}
+        quarter = make_frame(grid("2024-01-01", 2, "15min"), [0.0, 5.0])
+        out, _ = check_step_change(quarter, 5.0, Q)
+        assert qualities(out) == ["ok", "ok"]
+
+    def test_compares_one_interval_back(self):
+        t = pd.DatetimeIndex([ts("2024-01-01 00:00"), ts("2024-01-01 00:15"), ts("2024-01-01 01:00")])
+        out, step = check_step_change(make_frame(t, [0.0, 1.0, 50.0]), 5.0, Q)
+        assert qualities(out) == ["ok", "ok", "ok"] and step.changed == 0
 
     def test_nan_skipped(self):
         f = make_frame(grid("2024-01-01", 3), [10.0, NAN, 50.0])
@@ -252,7 +301,7 @@ class TestFillClimatology:
         filled = out[out["time_utc"] == ts("2023-01-01 06:00")]
         assert values(filled) == [pytest.approx(11.0)]  # mean of 10, 11, 12
         assert qualities(filled) == ["climatology"]
-        assert step == Step("fill_climatology", {"min_years": 3}, 1)
+        assert step == Step("fill_climatology", {"min_years": 3, "utc_offset": "+00:00"}, 1)
 
     def test_too_few_years(self):
         f = self.frame([2021, 2022, 2023], missing_year=2023)
@@ -269,11 +318,39 @@ class TestFillClimatology:
     def test_default_min_years(self):
         f = self.frame([2020, 2021, 2022, 2023], missing_year=2023)
         _, step = fill_climatology(f)
-        assert step.params == {"min_years": 3}
+        assert step.params == {"min_years": 3, "utc_offset": "+00:00"}
 
     def test_min_years_below_one(self):
         with pytest.raises(ValueError):
             fill_climatology(self.frame([2020, 2021], 2021), min_years=0)
+
+    def test_quarter_hours_group_separately(self):
+        t, v = [], []
+        for y in (2020, 2021, 2022, 2023):
+            for minute, base in ((0, 10.0), (15, 100.0)):
+                t.append(ts(f"{y}-03-01 06:{minute:02d}"))
+                v.append(NAN if (y == 2023 and minute == 15) else base)
+        out, step = fill_climatology(make_frame(pd.DatetimeIndex(t), v))
+        filled = out[out["time_utc"] == ts("2023-03-01 06:15")]
+        assert values(filled) == [pytest.approx(100.0)] and step.changed == 1
+
+    def test_daily_values_group_by_month(self):
+        t = [ts(f"{y}-02-{d:02d}") for y in (2020, 2021, 2022) for d in (1, 2)] + [ts("2023-02-10")]
+        v = [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, NAN]
+        out, step = fill_climatology(make_frame(pd.DatetimeIndex(t), v, variable="precipitation", unit="mm"))
+        assert values(out)[-1] == pytest.approx(3.0) and step.changed == 1
+
+    def test_local_days_keep_their_own_month(self):
+        # 18:00 UTC on 31 January is 1 February in Bhutan.
+        t = [ts(f"{y}-01-31 18:00") for y in (2020, 2021, 2022, 2023)]
+        jan = [ts(f"{y}-01-30 18:00") for y in (2020, 2021, 2022)]
+        f = make_frame(pd.DatetimeIndex(t + jan), [50.0, 50.0, 50.0, NAN, 1.0, 1.0, 1.0])
+        out, step = fill_climatology(f, utc_offset=BT)
+        filled = out[out["time_utc"] == ts("2023-01-31 18:00")]
+        assert values(filled) == [pytest.approx(50.0)]
+        assert step.params == {"min_years": 3, "utc_offset": "+06:00"}
+        utc_out, _ = fill_climatology(f)  # read in UTC, every row is January at 18:00
+        assert values(utc_out[utc_out["time_utc"] == ts("2023-01-31 18:00")]) == [pytest.approx(25.5)]
 
 
 class TestResample:
@@ -284,7 +361,7 @@ class TestResample:
         assert values(out) == [6.0, 15.0]
         assert qualities(out) == ["ok", "ok"]
         assert set(out["variable"]) == {"precipitation"} and set(out["unit"]) == {"mm"}
-        assert step == Step("resample", {"from": "PT1H", "to": "PT3H", "kind": "sum"}, 2)
+        assert step == Step("resample", {"from": "PT1H", "to": "PT3H", "kind": "sum", "utc_offset": "+00:00"}, 2)
 
     def test_mean(self):
         f = make_frame(grid("2024-01-01", 4), [100.0, 200.0, 300.0, 600.0], variable="ghi", unit="W/m2")
@@ -331,7 +408,9 @@ class TestResample:
         out, step = resample(f, H, timedelta(minutes=30), Kind.INSTANTANEOUS)
         assert times(out) == list(grid("2024-01-01", 5, "30min"))
         assert values(out) == [0.0, 5.0, 10.0, 20.0, 30.0]
-        assert step == Step("resample", {"from": "PT1H", "to": "PT30M", "kind": "instantaneous"}, 5)
+        assert step == Step(
+            "resample", {"from": "PT1H", "to": "PT30M", "kind": "instantaneous", "utc_offset": "+00:00"}, 5
+        )
 
     def test_instantaneous_coarsen_picks_values(self):
         f = make_frame(grid("2024-01-01 01:00", 6), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])  # 01:00 to 06:00
@@ -349,6 +428,49 @@ class TestResample:
         t = pd.DatetimeIndex([ts("2024-01-01 00:00"), ts("2024-01-01 02:00")])
         with pytest.raises(ValueError):
             resample(make_frame(t, [1.0, 2.0]), H, timedelta(hours=2), Kind.MEAN)
+
+    def test_quarter_hours_to_hourly_mean(self):
+        f = make_frame(grid("2024-01-01", 8, "15min"), [1.0, 2.0, 3.0, 6.0, 10.0, 10.0, 10.0, 10.0], variable="load", unit="MW")
+        out, step = resample(f, Q, H, Kind.MEAN)
+        assert times(out) == [ts("2024-01-01 00:00"), ts("2024-01-01 01:00")]
+        assert values(out) == [3.0, 10.0]
+        assert step.params == {"from": "PT15M", "to": "PT1H", "kind": "mean", "utc_offset": "+00:00"}
+
+    def test_quarter_hours_to_daily_sum(self):
+        f = make_frame(grid("2024-01-01", 96, "15min"), [0.25] * 96, variable="precipitation", unit="mm")
+        out, _ = resample(f, Q, DAY, Kind.SUM)
+        assert times(out) == [ts("2024-01-01")] and values(out) == [24.0]
+
+    def test_hourly_utc_to_local_days(self):
+        # 2024-01-01 00:00 to 2024-01-02 23:00 UTC; Bhutan days start at 18:00 UTC.
+        f = make_frame(grid("2024-01-01", 48), [1.0] * 48, variable="precipitation", unit="mm")
+        out, step = resample(f, H, DAY, Kind.SUM, utc_offset=BT)
+        assert times(out) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00"), ts("2024-01-02 18:00")]
+        assert values(out) == [None, 24.0, None]
+        assert qualities(out) == ["missing", "ok", "missing"]
+        assert step.params["utc_offset"] == "+06:00"
+
+    def test_targets_inside_input_intervals_are_refused(self):
+        f = make_frame(grid("2024-01-01", 48), [1.0] * 48, variable="precipitation", unit="mm")
+        with pytest.raises(ValueError):
+            resample(f, H, DAY, Kind.SUM, utc_offset=timedelta(hours=5, minutes=45))
+        days = make_frame(grid("2023-12-31 18:00", 3, "1D"), [1.0] * 3, variable="precipitation", unit="mm")
+        for kind in (Kind.SUM, Kind.MEAN):
+            with pytest.raises(ValueError):
+                resample(days, DAY, DAY, kind)
+
+    def test_instantaneous_moves_to_another_clock(self):
+        f = make_frame(grid("2024-01-01", 3), [0.0, 4.0, 8.0])
+        out, step = resample(f, H, H, Kind.INSTANTANEOUS, utc_offset=timedelta(hours=5, minutes=45))
+        assert times(out) == [ts("2024-01-01 00:15"), ts("2024-01-01 01:15")]
+        assert values(out) == [1.0, 5.0]
+        assert step.changed == 2
+
+    def test_daily_mean_from_hourly(self):
+        vals = [float(h) for h in range(24)]
+        f = make_frame(grid("2024-01-01", 24), vals, variable="ghi", unit="W/m2")
+        out, _ = resample(f, H, DAY, Kind.MEAN)
+        assert values(out) == [pytest.approx(11.5)]
 
 
 finite = st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False)

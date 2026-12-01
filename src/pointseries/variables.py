@@ -12,9 +12,16 @@ The ``kind`` of a variable decides how resampling treats it:
 * ``Kind.MEAN``: an average over the interval, such as mean irradiance in
   W/m2 or mean load in MW. Coarser intervals take the duration-weighted
   average.
-* ``Kind.INSTANTANEOUS``: a reading at the labelled instant, such as air
-  temperature at the top of the hour. Values between readings come from
-  linear interpolation.
+* ``Kind.INSTANTANEOUS``: a reading at the labelled instant, such as an
+  air temperature reading. Values between readings come from linear
+  interpolation.
+
+A definition holds nothing that depends on the interval, so a 15-minute
+source, an hourly one and a daily one can share it. A sum's unit is the
+total over whatever interval the series has: ``mm`` of rain in 15 minutes
+or in a day. Limits that do depend on the interval, such as the largest
+believable change from one value to the next, belong to the adapter that
+knows its interval (``Adapter.step_limits``).
 """
 
 from __future__ import annotations
@@ -50,9 +57,9 @@ class Variable:
             ``"Global horizontal irradiance"``.
         valid_range: ``(low, high)`` physical limits in the canonical unit,
             inclusive, or ``None`` for no range check. Values outside are
-            flagged, never deleted.
-        max_step_change: Largest believable change between consecutive
-            hourly values, in the canonical unit, or ``None`` for no check.
+            flagged, never deleted. For a sum, choose limits that hold at
+            every interval the variable may be stored at, or leave it
+            ``None``.
 
     Raises:
         VariableError: On construction, if ``name`` breaks the naming rule,
@@ -65,7 +72,6 @@ class Variable:
     kind: Kind
     description: str = ""
     valid_range: tuple[float, float] | None = None
-    max_step_change: float | None = None
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""

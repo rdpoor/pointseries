@@ -13,9 +13,9 @@ from pointseries.provenance import Licence
 from pointseries.schema import CANONICAL_COLUMNS
 from pointseries.timeconv import Label, TimeConvention
 from pointseries.variables import Kind, Variable
-from tests.helpers import GELEPHU, TEMP, THIMPHU, grid, qualities, times, ts, values
+from tests.helpers import BT, DAY, GELEPHU, Q, RAIN, TEMP, THIMPHU, grid, qualities, times, ts, values
 
-LOAD = Variable("load", "MW", Kind.MEAN, "Feeder load", (0.0, 500.0), None)
+LOAD = Variable("load", "MW", Kind.MEAN, "Feeder load", (0.0, 500.0))
 RESEARCH = Licence("Research only", "https://example.org/terms", "Data courtesy of the utility", False)
 BHUTAN = TimeConvention(utc_offset=timedelta(hours=6), label=Label.START)
 
@@ -42,9 +42,30 @@ def make(path, **kw) -> FileAdapter:
         variables=[LOAD, TEMP],
         time_convention=BHUTAN,
         licence=RESEARCH,
+        interval=timedelta(hours=1),
+        max_fill_gap=timedelta(hours=3),
     )
     args.update(kw)
     return FileAdapter("feeder_gelephu", path, **args)
+
+
+DAILY_RAIN = "Date,Rainfall (mm)\n2024-01-01,5\n2024-01-02,\n2024-01-03,7.5\n"
+
+
+def make_daily(path, **kw) -> FileAdapter:
+    """A station file of daily rainfall for Bhutan local days."""
+    args = dict(
+        site=GELEPHU,
+        time_column="Date",
+        columns={"Rainfall (mm)": ("precipitation", "mm")},
+        variables=[RAIN],
+        time_convention=BHUTAN,
+        licence=RESEARCH,
+        interval=DAY,
+        max_fill_gap=timedelta(days=2),
+    )
+    args.update(kw)
+    return FileAdapter("nchm_gelephu_rain", path, **args)
 
 
 def req(variables=("load", "temp_2m"), start="2024-01-01", end="2024-01-02", site=GELEPHU):
@@ -61,6 +82,35 @@ class TestConstruction:
         assert a.max_fill_gap == timedelta(hours=1)
         assert a.version == "2"
         assert {v.name for v in a.variables} == {"load", "temp_2m"}
+
+    def test_interval_and_fill_gap_are_required(self, tmp_path):
+        path = write_csv(tmp_path)
+        base = dict(
+            site=GELEPHU,
+            time_column="Timestamp",
+            columns={"Load (kW)": ("load", "kW")},
+            variables=[LOAD],
+            time_convention=BHUTAN,
+            licence=RESEARCH,
+        )
+        with pytest.raises(TypeError):
+            FileAdapter("f", path, **base, max_fill_gap=timedelta(hours=3))  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            FileAdapter("f", path, **base, interval=timedelta(hours=1))  # type: ignore[call-arg]
+
+    @pytest.mark.parametrize("interval", [timedelta(0), timedelta(hours=-1)])
+    def test_bad_interval(self, tmp_path, interval):
+        with pytest.raises(AdapterError):
+            make(write_csv(tmp_path), interval=interval)
+
+    def test_step_limits(self, tmp_path):
+        assert dict(make(write_csv(tmp_path)).step_limits) == {}
+        a = make(write_csv(tmp_path), step_limits={"load": 50.0})
+        assert dict(a.step_limits) == {"load": 50.0}
+
+    def test_step_limit_for_unmapped_variable(self, tmp_path):
+        with pytest.raises(AdapterError):
+            make(write_csv(tmp_path), step_limits={"ghi": 100.0})
 
     def test_missing_file(self, tmp_path):
         with pytest.raises(AdapterError):
@@ -176,6 +226,43 @@ class TestParse:
         with pytest.raises(AdapterError) as info:
             make(path).parse(path.read_bytes(), req())
         assert "row 4" in str(info.value)
+
+    def test_daily_file_of_local_days(self, tmp_path):
+        path = write_csv(tmp_path, DAILY_RAIN, "rain.csv")
+        a = make_daily(path)
+        out = a.parse(path.read_bytes(), FetchRequest(GELEPHU, ("precipitation",), ts("2023-12-31 18:00"), ts("2024-01-03 18:00")))
+        assert times(out) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00"), ts("2024-01-02 18:00")]
+        assert values(out) == [5.0, None, 7.5]
+        assert qualities(out) == ["ok", "missing", "ok"]
+        assert set(out["unit"]) == {"mm"}
+
+    def test_end_labelled_daily_file(self, tmp_path):
+        path = write_csv(tmp_path, DAILY_RAIN, "rain.csv")
+        a = make_daily(path, time_convention=TimeConvention(utc_offset=BT, label=Label.END))
+        out = a.parse(path.read_bytes(), FetchRequest(GELEPHU, ("precipitation",), ts("2023-12-30 18:00"), ts("2024-01-03 18:00")))
+        assert times(out)[0] == ts("2023-12-30 18:00")
+
+    def test_fifteen_minute_file(self, tmp_path):
+        text = "Timestamp,Load (kW)\n2024-01-01 00:15,1000\n2024-01-01 00:30,1100\n2024-01-01 00:45,\n"
+        path = write_csv(tmp_path, text)
+        a = make(
+            path,
+            columns={"Load (kW)": ("load", "kW")},
+            variables=[LOAD],
+            time_convention=TimeConvention(label=Label.END),
+            interval=Q,
+            max_fill_gap=timedelta(minutes=45),
+        )
+        out = a.parse(path.read_bytes(), req(("load",)))
+        assert times(out) == list(grid("2024-01-01 00:00", 3, "15min"))
+        assert values(out) == [1.0, 1.1, None]
+
+    def test_timestamp_off_the_grid_names_row(self, tmp_path):
+        path = write_csv(tmp_path, "Date,Rainfall (mm)\n2024-01-01,5\n2024-01-02 12:00,3\n", "rain.csv")
+        a = make_daily(path)
+        with pytest.raises(AdapterError) as info:
+            a.parse(path.read_bytes(), FetchRequest(GELEPHU, ("precipitation",), ts("2023-12-31 18:00"), ts("2024-01-03 18:00")))
+        assert "row 3" in str(info.value)
 
     def test_excel(self, tmp_path):
         pytest.importorskip("openpyxl")

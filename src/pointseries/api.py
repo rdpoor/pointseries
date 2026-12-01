@@ -10,9 +10,14 @@ A typical notebook does three things::
     h = ps.frame([("open_meteo_archive", "gelephu", "ghi"),
                   ("open_meteo_archive", "gelephu", "temp_2m")],
                  "2015-01-01", "2025-01-01")
-    h.frame         # hourly UTC values, one column per series
+    h.frame         # one column per series, at the source's own interval
     h.completeness  # share of ok, suspect, filled and missing per column
     h.provenance()  # where every column came from
+
+Nothing here assumes hourly data. Each adapter declares its own interval,
+15 minutes or a day as readily as an hour, and ``frame`` hands off at the
+columns' own interval or at any coarser one you ask for, such as
+``interval=timedelta(days=1)``.
 
 ``fetch`` downloads only what the store lacks, caches the raw bytes,
 parses them, puts them on a regular grid, flags suspect values and stores
@@ -171,6 +176,10 @@ class PointSeries:
     ) -> FetchReport:
         """Bring the store up to date for one site over ``[start, end)``.
 
+        ``[start, end)`` is first widened outward to the adapter's grid, so
+        a plain date asked of a daily source in local days still covers
+        whole days.
+
         Steps:
 
         1. Find the ranges the store lacks for any of ``variables``. With
@@ -181,14 +190,14 @@ class PointSeries:
            limiter, and cache the bytes. Provisional requests are cached
            under today's date (UTC) as their vintage.
         4. Parse each response and put each variable's rows on a regular
-           grid over the request's span, so hours the source skipped are
+           grid over the request's span, so intervals the source skipped are
            stored as ``missing`` and not asked for again. A variable with no
            rows at all in a response stores nothing, so that range is asked
            for again next time.
         5. For each variable, merge the new rows with the stored series (new
-           rows replace stored rows at the same times), run the range and
-           step-change checks the variable defines over the whole merged
-           series, and write the rows that are new or whose value or quality
+           rows replace stored rows at the same times), run the range check
+           the variable defines and the step-change check the adapter's
+           ``step_limits`` define over the whole merged series, and write the rows that are new or whose value or quality
            changed. The manifest gains this run's raw files and, in order,
            its ``regularize`` and check steps, so its steps read as the
            series' history. The manifest is written even when no row
@@ -228,19 +237,30 @@ class PointSeries:
         start: TimeLike,
         end: TimeLike,
         *,
-        interval: timedelta = timedelta(hours=1),
+        interval: timedelta | None = None,
+        utc_offset: timedelta = timedelta(0),
         max_gap: timedelta | None = None,
         climatology: bool = False,
     ) -> Handoff:
         """Build a model-ready frame from stored series.
 
-        For each column: read the stored series over ``[start, end)``; put
-        it on the adapter's grid over that range, so times never fetched
-        become ``missing``; fill gaps up to ``max_gap`` (default: the
-        adapter's ``max_fill_gap``); if ``climatology``, fill what remains
-        from other years; and if ``interval`` differs from the adapter's,
-        resample by the variable's kind. Then line all columns up on one
-        regular UTC index covering ``[start, end)``. Each column's manifest
+        The frame's grid is ``interval`` on the clock ``utc_offset`` from
+        UTC, as ``pointseries.timeconv.on_grid`` describes. ``interval``
+        defaults to the columns' native interval, which they must then
+        share. ``utc_offset`` defaults to UTC; pass ``timedelta(hours=6)``
+        for daily values over Bhutan local days. Plain dates given as
+        ``start`` or ``end`` are read as midnight on the frame's clock.
+
+        For each column: read the stored series; put it on the adapter's
+        grid over the smallest span of that grid covering ``[start, end)``,
+        so times never fetched become ``missing``; fill gaps up to
+        ``max_gap`` (default: the adapter's ``max_fill_gap``); if
+        ``climatology``, fill what remains from other years, reading months
+        on the adapter's clock; and if the frame's grid differs from the
+        adapter's, resample by the variable's kind onto it. Two grids differ
+        unless they hold the same timestamps, so an hourly UTC series needs
+        no resampling for an hourly frame at UTC+6. Then line all columns up
+        on one index covering ``[start, end)``. Each column's manifest
         is the stored one plus the steps applied here, in that order:
         ``regularize``, ``fill_gaps``, then ``fill_climatology`` and
         ``resample`` when they run. A series with no rows in range is all
@@ -253,9 +273,14 @@ class PointSeries:
         the text.
 
         Raises:
-            ValueError: If ``columns`` is empty or repeats a column,
-                ``start`` is not before ``end``, or either is not a whole
-                number of ``interval`` steps after 1970-01-01 00:00 UTC.
+            ValueError: If ``columns`` is empty or repeats a column;
+                ``start`` is not before ``end``; either is off the frame's
+                grid; ``interval`` is ``None`` and the columns' native
+                intervals differ; or a sum or mean column cannot be
+                resampled onto the frame's grid because its intervals do not
+                fit inside the frame's (daily values for local days cannot
+                become daily values for UTC days). The message names the
+                column.
             KeyError: If a column names a series the store does not hold.
         """
         raise NotImplementedError

@@ -1,7 +1,8 @@
 """Data you got by hand: a CSV or Excel file for one site.
 
-A utility's hourly load export, a met station's spreadsheet from NCHM, a
-plant's daily output log: none of these has an API, but each deserves the
+A utility's 15-minute load export, a met station's daily rainfall
+spreadsheet from NCHM, a plant's hourly output log: none of these has an
+API, but each deserves the
 same cache, cleaning and provenance as downloaded data. ``FileAdapter``
 reads one file for one site and treats it as a dataset of its own.
 
@@ -9,6 +10,12 @@ The file's bytes go into the raw cache like any response, and the request
 description includes the file's SHA-256. Editing the file therefore makes a
 new raw entry instead of a conflict, and the manifest shows exactly which
 version of the file a series came from.
+
+A file in local time sets ``utc_offset`` in its ``TimeConvention``. That
+offset also sets the clock of the file's grid, so a file of daily totals
+for Bhutan local days stores each day at 18:00 UTC the day before. Set it
+even when the file's timestamps carry their own offset, since the grid
+needs it either way.
 
 Excel needs the optional extra: ``uv add 'pointseries[excel]'``.
 """
@@ -49,10 +56,11 @@ class FileAdapter(Adapter):
         variables: Sequence[Variable],
         time_convention: TimeConvention,
         licence: Licence,
-        interval: timedelta = timedelta(hours=1),
+        interval: timedelta,
+        max_fill_gap: timedelta,
+        step_limits: Mapping[str, float] | None = None,
         sheet: str | None = None,
         time_format: str | None = None,
-        max_fill_gap: timedelta = timedelta(hours=3),
         version: str = "1",
     ) -> None:
         """Describe one file.
@@ -70,21 +78,27 @@ class FileAdapter(Adapter):
             variables: Definitions of the canonical variables named in
                 ``columns``.
             time_convention: How the file's timestamps are labelled. A file
-                in local standard time sets ``utc_offset``.
+                in local standard time sets ``utc_offset``, which is also
+                the clock of the file's grid.
             licence: Terms the data came with. Data shared for research
                 only should say ``commercial_use=False``.
-            interval: The file's time step.
+            interval: The file's time step, such as
+                ``timedelta(minutes=15)`` or ``timedelta(days=1)``.
             sheet: Sheet name for Excel files; the first sheet if ``None``.
             time_format: ``strptime`` format for the timestamps, or ``None``
                 to let pandas infer it.
             max_fill_gap: Longest gap interpolation may fill in this data.
+            step_limits: Largest believable change from one value to the
+                next, by canonical variable name, as
+                ``Adapter.step_limits``. ``None`` for no step checks.
             version: Bump when you change how this file is read.
 
         Raises:
             pointseries.adapters.AdapterError: If ``path`` does not exist or
                 has another extension, a column maps to a variable missing
-                from ``variables``, or a unit cannot convert to the
-                variable's canonical unit.
+                from ``variables``, a unit cannot convert to the variable's
+                canonical unit, ``step_limits`` names a variable not in
+                ``columns``, or ``interval`` is not positive.
         """
         raise NotImplementedError
 
@@ -111,12 +125,14 @@ class FileAdapter(Adapter):
         """Read the file's bytes into a canonical table for the request.
 
         Empty cells become NaN with quality ``missing``. Timestamps convert
-        with ``time_convention``; units convert per ``columns``. Rows
-        outside ``[request.start, request.end)`` are dropped.
+        with ``time_convention`` and ``interval``; units convert per
+        ``columns``. Rows outside ``[request.start, request.end)`` are
+        dropped.
 
         Raises:
             pointseries.adapters.AdapterError: If the time column or a mapped
-                column is absent, or a timestamp cannot be read. The message
+                column is absent, a timestamp cannot be read, or a timestamp
+                is off the file's grid. The message
                 gives the row as ``row N``, counting the header as row 1, so
                 it matches what a spreadsheet shows.
         """

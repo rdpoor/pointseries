@@ -1,9 +1,10 @@
 # pointseries
 
 pointseries fetches time series for named points on the ground, cleans them,
-caches them and hands them to a model as a regular hourly UTC table. Every
-column it hands over can say which raw file it came from, which licence
-covers it and what was done to each value on the way.
+caches them and hands them to a model as a regular table at whatever
+interval the model needs: 15-minute load, hourly weather, daily rainfall.
+Every column it hands over can say which raw file it came from, which
+licence covers it and what was done to each value on the way.
 
 It is domain-free. The core knows sites, variables, units, time conventions,
 caching and provenance. Knowledge of a particular source (Open-Meteo, a
@@ -66,6 +67,8 @@ Python 3.12 or later.
 In a notebook or script:
 
 ```python
+from datetime import timedelta
+
 from pointseries import PointSeries, SiteRegistry
 
 ps = PointSeries("data/", SiteRegistry.from_yaml("sites.yaml"))
@@ -75,11 +78,9 @@ report = ps.fetch("open_meteo_archive", "gelephu",
                   "2015-01-01", "2025-01-01")
 print(report.fetched, "requests sent;", report.from_cache, "served from cache")
 
-h = ps.frame(
-    [("open_meteo_archive", "gelephu", v) for v in ("ghi", "temp_2m", "wind_speed_100m")],
-    "2015-01-01", "2025-01-01",
-)
-h.frame          # hourly UTC values, one column per series
+columns = [("open_meteo_archive", "gelephu", v) for v in ("ghi", "temp_2m", "wind_speed_100m")]
+h = ps.frame(columns, "2015-01-01", "2025-01-01")
+h.frame          # hourly values (Open-Meteo's interval), one column per series
 h.completeness   # fraction ok / suspect / filled / climatology / missing, per column
 h.provenance()   # one row per column: source, licence, raw files, steps
 h.attributions() # text to put under a figure
@@ -88,6 +89,14 @@ h.attributions() # text to put under a figure
 Running the same `fetch` again sends nothing: the store already holds the
 data.
 
+The same stored data can be handed off at a coarser interval, here daily
+values over Bhutan local days:
+
+```python
+d = ps.frame(columns, "2015-01-01", "2025-01-01",
+             interval=timedelta(days=1), utc_offset=timedelta(hours=6))
+```
+
 ### Concepts
 
 - **Site.** A named point: latitude, longitude, elevation, IANA zone, tags.
@@ -95,14 +104,24 @@ data.
 - **Variable.** A canonical name (`ghi`, `temp_2m`), one canonical unit and a
   kind: `instantaneous`, `mean` or `sum`. The kind decides resampling: sums
   add, means take the duration-weighted average, instantaneous values
-  interpolate. Adapters declare the variables they produce.
+  interpolate. A variable says nothing about intervals, so a 15-minute and a
+  daily source can share one. Adapters declare the variables they produce.
 - **Dataset.** What one adapter produces. Its name is the `dataset_id`, such
   as `open_meteo_archive`. A file you load by hand becomes a dataset with a
   name you choose.
 - **Time.** Stored timestamps are UTC. For means and sums a timestamp marks
-  the start of its interval: the `ghi` value at 10:00 covers 10:00 to 11:00.
-  Times you pass in must carry a zone, or be plain dates (read as midnight
-  UTC). A naive `datetime` raises an error rather than being guessed.
+  the start of its interval: an hourly `ghi` value at 10:00 covers 10:00 to
+  11:00, and a daily rainfall total at 00:00 covers the whole day. Times you
+  pass in must carry a zone, or be plain dates (read as midnight UTC, or
+  midnight on the frame's clock in `frame`). A naive `datetime` raises an
+  error rather than being guessed.
+- **Interval and grid.** Each dataset has one fixed interval, which its
+  adapter declares: 15 minutes, an hour, a day or any other fixed length.
+  Its values sit on a grid of that interval, counted from midnight on the
+  source's own clock. Hourly UTC data sits on the hour; daily totals for
+  Bhutan local days sit at 18:00 UTC, because local midnight is 18:00 UTC
+  the day before. Calendar months and years are not fixed lengths and are
+  not supported yet.
 - **Quality.** Every value carries one flag, best to worst: `ok`,
   `suspect_range`, `suspect_step`, `filled`, `climatology`, `missing`.
   Suspect values keep their numbers. Nothing is deleted.
@@ -112,19 +131,69 @@ data.
 
 ### Stored data versus handed-off data
 
-`fetch` stores what the source said, on a regular grid, with suspect values
-flagged. It never fills gaps. `frame` fills and resamples for one use and
-records those steps in the manifests it returns. Two analyses can fill the
-same stored series differently without either one changing the store.
+`fetch` stores what the source said, at the source's own interval, on a
+regular grid, with suspect values flagged. It never fills gaps. `frame`
+fills and resamples for one use and records those steps in the manifests it
+returns. Two analyses can fill or resample the same stored series
+differently without either one changing the store.
+
+### Choosing the hand-off interval
+
+`frame` hands off at the columns' own interval unless you pass `interval`.
+Columns with different intervals need one, such as 15-minute load beside
+hourly weather. Sums and means can only get coarser: 15-minute load can
+become hourly or daily, but hourly weather cannot become 15-minute weather
+except for instantaneous variables, which interpolate. A daily frame needs
+a clock: `utc_offset=timedelta(hours=6)` gives Bhutan days, the default
+gives UTC days. A series stored in local days cannot be handed off in UTC
+days, because each local day straddles two UTC days, and `frame` says so
+rather than guessing. Instantaneous values are sampled, not averaged: a
+daily frame of temperature holds the reading at the start of each day.
 
 ### Filling gaps
 
 Each adapter declares the longest gap interpolation may fill in its data
-(three hours for Open-Meteo). Override it per call with
-`frame(..., max_gap=timedelta(hours=6))`. Gaps longer than that stay
-`missing` unless you ask for `climatology=True`, which fills them from the
-average of the same month and hour in other years and flags them
-`climatology`.
+(three hours for Open-Meteo's hourly data; a daily file might allow two
+days). Override it per call with `frame(..., max_gap=timedelta(hours=6))`.
+Gaps longer than that stay `missing` unless you ask for `climatology=True`,
+which fills them from the average of the same month and time of day in
+other years and flags them `climatology`. For daily data that is the
+average for the month.
+
+### Your own files, at any interval
+
+A spreadsheet of daily rainfall from a met station, or a utility's
+15-minute load export, becomes a dataset with `FileAdapter`. You declare
+its interval and its clock:
+
+```python
+from pointseries import Label, TimeConvention
+from pointseries.adapters.files import FileAdapter
+from pointseries.adapters.open_meteo import OpenMeteoArchive
+
+sites = SiteRegistry.from_yaml("sites.yaml")
+station = FileAdapter(
+    "nchm_gelephu_rain", "gelephu_daily_rain.csv",
+    site=sites.get("gelephu"),
+    time_column="Date",
+    columns={"Rainfall (mm)": ("precipitation", "mm")},
+    variables=[OpenMeteoArchive().variable("precipitation")],  # share one definition
+    time_convention=TimeConvention(utc_offset=timedelta(hours=6), label=Label.START),
+    licence=station_terms,  # a Licence; commercial_use=False if shared for research only
+    interval=timedelta(days=1),
+    max_fill_gap=timedelta(days=2),
+)
+ps = PointSeries("data/", sites, adapters=[station])
+ps.fetch("nchm_gelephu_rain", "gelephu", ["precipitation"], "2015-01-01", "2025-01-01")
+rain = ps.frame([("nchm_gelephu_rain", "gelephu", "precipitation")],
+                "2015-01-01", "2025-01-01", utc_offset=timedelta(hours=6))
+```
+
+`utc_offset` in the time convention says the dates are Bhutan local days,
+so each is stored at 18:00 UTC the day before. Passing the same offset to
+`frame` hands them off as Bhutan days. Hourly Open-Meteo rainfall can join
+that frame as a second column if you also pass `interval=timedelta(days=1)`:
+it is summed into the same local days.
 
 ### Licences and commercial work
 
@@ -147,8 +216,8 @@ automatically, and [Quarto](https://quarto.org) for finished reports. Put
 
 | Dataset | Source | Variables | Licence | Commercial use |
 |---|---|---|---|---|
-| `open_meteo_archive` | Open-Meteo historical weather (ERA5-based) | `temp_2m`, `ghi`, `dni`, `dhi`, `wind_speed_10m`, `wind_speed_100m`, `wind_direction_100m`, `precipitation`, `cloud_cover` | CC BY 4.0 | No (free tier) |
-| a name you choose | `FileAdapter`: a CSV or Excel file you supply | as you map them | as you declare | as you declare |
+| `open_meteo_archive` | Open-Meteo historical weather (ERA5-based), hourly | `temp_2m`, `ghi`, `dni`, `dhi`, `wind_speed_10m`, `wind_speed_100m`, `wind_direction_100m`, `precipitation`, `cloud_cover` | CC BY 4.0 | No (free tier) |
+| a name you choose | `FileAdapter`: a CSV or Excel file you supply, at any interval | as you map them | as you declare | as you declare |
 
 Planned: NASA POWER hourly, GEOGloWS river flow.
 
@@ -189,7 +258,7 @@ src/pointseries/
   sites.py           Site, SiteRegistry
   variables.py       Kind, Variable, VariableCatalogue
   units.py           fixed unit table and convert()
-  timeconv.py        TimeConvention, parse_utc, iso_duration
+  timeconv.py        TimeConvention, parse_utc, grid helpers, iso_duration, iso_offset
   schema.py          canonical columns, Quality, validate
   ratelimit.py       multi-window RateLimiter with a persisted call log
   retry.py           RetryPolicy: what to retry, how long to wait

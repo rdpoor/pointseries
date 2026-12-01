@@ -42,12 +42,16 @@ class TestFetchRequest:
 class TestDefaults:
     def test_class_attribute_defaults(self):
         a = DummyAdapter()
-        assert a.interval == timedelta(hours=1)
         assert a.rate_limits == ()
         assert a.credential_env is None
         assert a.max_span is None
-        assert a.max_fill_gap == timedelta(hours=3)
         assert a.provisional_age is None
+        assert dict(Adapter.step_limits) == {}
+
+    def test_no_default_interval_or_fill_gap(self):
+        # Nothing about a source's step can be assumed, so each adapter declares both.
+        assert not hasattr(Adapter, "interval")
+        assert not hasattr(Adapter, "max_fill_gap")
 
     def test_abstract(self):
         with pytest.raises(TypeError):

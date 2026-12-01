@@ -23,9 +23,11 @@ Writing an adapter:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -71,7 +73,14 @@ class FetchRequest:
 class Adapter(ABC):
     """Base class for data sources.
 
-    Class attributes a subclass sets:
+    Class attributes a subclass sets. ``interval`` and ``max_fill_gap``
+    have no default, because nothing about a source's step can be assumed:
+    one source reports every 15 minutes, another once a day.
+
+    The source's grid is whole steps of ``interval`` counted from midnight,
+    1 January 1970, on the clock of ``time_convention.utc_offset``, as
+    ``pointseries.timeconv.on_grid`` describes. ``parse`` puts every
+    timestamp on it, and the store keeps the series on it.
 
     Attributes:
         name: Unique adapter name; also the ``dataset_id`` of what it
@@ -80,8 +89,10 @@ class Adapter(ABC):
             show which parser made a series.
         licence: Terms of the data.
         time_convention: How the source labels time, for variables that do
-            not say otherwise (see ``convention_for``).
-        interval: The source's native step, such as one hour.
+            not say otherwise (see ``convention_for``). Its ``utc_offset``
+            is the clock of the source's grid.
+        interval: The source's native step, such as 15 minutes, one hour or
+            one day. Required.
         rate_limits: Windows the source enforces. Empty if none.
         retry: How to retry failed requests.
         credential_env: Name of the environment variable holding an API
@@ -89,8 +100,15 @@ class Adapter(ABC):
         max_span: Longest time range one request may cover, or ``None`` for
             no limit.
         max_fill_gap: Longest run of missing values ``fill_gaps`` may
-            interpolate across for this source's data. A session's
-            hand-off can override it per call.
+            interpolate across for this source's data, such as three hours
+            for hourly weather or two days for daily rainfall. Required. A
+            session's hand-off can override it per call.
+        step_limits: Largest believable change from one value to the next
+            at this source's interval, in the canonical unit, by variable
+            name, such as ``{"temp_2m": 10.0}`` for hourly temperature. A
+            variable not listed gets no step-change check. The limit lives
+            here and not on the variable because it depends on the
+            interval.
         provisional_age: Data newer than this may still be revised by the
             source, or ``None`` if the source never revises.
         variables: The variables this adapter produces, with their
@@ -101,12 +119,13 @@ class Adapter(ABC):
     version: ClassVar[str]
     licence: ClassVar[Licence]
     time_convention: ClassVar[TimeConvention]
-    interval: ClassVar[timedelta] = timedelta(hours=1)
+    interval: ClassVar[timedelta]
     rate_limits: ClassVar[tuple[Window, ...]] = ()
     retry: ClassVar[RetryPolicy] = RetryPolicy()
     credential_env: ClassVar[str | None] = None
     max_span: ClassVar[timedelta | None] = None
-    max_fill_gap: ClassVar[timedelta] = timedelta(hours=3)
+    max_fill_gap: ClassVar[timedelta]
+    step_limits: ClassVar[Mapping[str, float]] = MappingProxyType({})
     provisional_age: ClassVar[timedelta | None] = None
     variables: ClassVar[tuple[Variable, ...]] = ()
 
@@ -125,7 +144,8 @@ class Adapter(ABC):
         Defaults to ``time_convention``. Sources that label variables
         differently, such as Open-Meteo, where instantaneous values sit on
         their hour and hourly means sit on the end of their hour, override
-        this.
+        this. An override may change the label but never ``utc_offset``,
+        so every variable of a source shares one grid.
         """
         raise NotImplementedError
 
@@ -209,7 +229,8 @@ class Adapter(ABC):
         The result holds one row per native interval per requested
         variable, for ``request.site``, within ``[request.start,
         request.end)``; values in canonical units; ``time_utc`` converted
-        with ``convention_for(variable)``; quality ``ok``, or ``missing``
+        with ``convention_for(variable).to_utc_start(times, interval)``, so
+        it lies on the source's grid; quality ``ok``, or ``missing``
         with NaN where the source gave no value; ``dataset_id`` set to
         ``name``.
 

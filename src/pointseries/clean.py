@@ -19,8 +19,15 @@ Three rules hold throughout:
 Each ``Step.changed`` counts the rows whose value or quality that call
 changed, so running a check twice records zero the second time.
 
+Nothing here assumes an interval: a series may step every 15 minutes,
+every hour or every day. Functions that build or read a grid take its
+``interval`` and the ``utc_offset`` of its clock, as
+``pointseries.timeconv.on_grid`` describes.
+
 Durations in ``Step.params`` are ISO 8601 strings made by
-``pointseries.timeconv.iso_duration``, such as ``"PT1H"``.
+``pointseries.timeconv.iso_duration``, such as ``"PT15M"`` or ``"P1D"``,
+and UTC offsets are strings made by ``pointseries.timeconv.iso_offset``,
+such as ``"+06:00"``.
 """
 
 from __future__ import annotations
@@ -50,14 +57,15 @@ def regularize(
     *,
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
+    utc_offset: timedelta = timedelta(0),
 ) -> tuple[pd.DataFrame, Step]:
     """Put a series on a regular grid with one row per interval.
 
     The grid runs from ``start`` (default: the first timestamp in
     ``frame``) up to but not including ``end`` (default: one interval after
     the last timestamp), in steps of ``interval``. Passing the span that
-    was asked of the source means hours it skipped at either end get rows
-    too. Rows that repeat a timestamp with the same value collapse to one,
+    was asked of the source means intervals it skipped at either end get
+    rows too. Rows that repeat a timestamp with the same value collapse to one,
     keeping the worse quality; two NaN values count as the same. Grid
     timestamps with no row get one with ``value`` NaN and quality
     ``missing``, copying ``site``, ``variable``, ``unit`` and
@@ -67,16 +75,17 @@ def regularize(
     is no series to copy those columns from.
 
     Returns:
-        The regular table, sorted by time, and
-        ``Step("regularize", {"interval": ...}, changed=<rows added>)``.
+        The regular table, sorted by time, and ``Step("regularize",
+        {"interval": ..., "utc_offset": ...}, changed=<rows added>)``.
 
     Raises:
         DuplicateTimestamps: If a timestamp repeats with different values.
-        ValueError: If any timestamp, ``start`` or ``end`` is not a whole
-            number of intervals after 1970-01-01 00:00 UTC (an hourly series
-            must sit on the hour); a row lies outside ``[start, end)``;
-            ``start`` is not before ``end``; or ``frame`` holds more than
-            one series.
+        ValueError: If any timestamp, ``start`` or ``end`` is off the grid
+            of ``interval`` on the clock ``utc_offset`` from UTC (so an
+            hourly UTC series must sit on the hour, and a daily series of
+            Bhutan local days at 18:00 UTC); a row lies outside ``[start,
+            end)``; ``start`` is not before ``end``; or ``frame`` holds more
+            than one series.
     """
     raise NotImplementedError
 
@@ -98,13 +107,14 @@ def check_step_change(
 ) -> tuple[pd.DataFrame, Step]:
     """Flag values that jump implausibly from the previous value.
 
-    ``max_change`` is the largest believable change over one hour. For other
-    intervals it scales in proportion: four times as much over four hours,
-    half as much over 30 minutes. Each row is compared with the row one
-    ``interval`` earlier; a value whose absolute difference from it
-    exceeds the scaled limit is flagged ``suspect_step``, and the earlier
-    value is not. A row with no row one interval earlier, or with NaN on
-    either side, is skipped, so the series need not be regular.
+    ``max_change`` is the largest believable change from one value to the
+    next at this ``interval``, used as it is: it is not scaled, because how
+    far a value can move over a day bears no fixed ratio to how far it can
+    move over an hour. Each row is compared with the row one ``interval``
+    earlier; a value whose absolute difference from it exceeds
+    ``max_change`` is flagged ``suspect_step``, and the earlier value is
+    not. A row with no row one interval earlier, or with NaN on either
+    side, is skipped, so the series need not be regular.
 
     Returns:
         The flagged table and ``Step("check_step_change", {"max_change":
@@ -138,17 +148,25 @@ def fill_gaps(frame: pd.DataFrame, max_gap: timedelta, interval: timedelta) -> t
     raise NotImplementedError
 
 
-def fill_climatology(frame: pd.DataFrame, *, min_years: int = 3) -> tuple[pd.DataFrame, Step]:
+def fill_climatology(
+    frame: pd.DataFrame, *, min_years: int = 3, utc_offset: timedelta = timedelta(0)
+) -> tuple[pd.DataFrame, Step]:
     """Fill remaining missing values from the average of other years.
 
     Each ``missing`` row gets the mean of the ``ok`` values at the same
-    calendar month and UTC hour in every year of ``frame``, provided at
+    calendar month and time of day in every year of ``frame``, provided at
     least ``min_years`` distinct years contribute; otherwise it stays
     ``missing``. Filled rows get quality ``climatology``.
 
+    Month, time of day and year are read on the clock ``utc_offset`` from
+    UTC, so a daily series of Bhutan local days, stored at 18:00 UTC, keeps
+    1 February in February. Time of day is exact to the minute: a 15-minute
+    series groups each quarter hour on its own, and a daily series has one
+    group per month.
+
     Returns:
         The filled table and ``Step("fill_climatology", {"min_years":
-        min_years}, changed=<rows filled>)``.
+        min_years, "utc_offset": ...}, changed=<rows filled>)``.
 
     Raises:
         ValueError: If ``min_years`` is below 1.
@@ -157,7 +175,12 @@ def fill_climatology(frame: pd.DataFrame, *, min_years: int = 3) -> tuple[pd.Dat
 
 
 def resample(
-    frame: pd.DataFrame, interval: timedelta, target: timedelta, kind: Kind
+    frame: pd.DataFrame,
+    interval: timedelta,
+    target: timedelta,
+    kind: Kind,
+    *,
+    utc_offset: timedelta = timedelta(0),
 ) -> tuple[pd.DataFrame, Step]:
     """Change a regular series from ``interval`` to ``target`` steps.
 
@@ -172,8 +195,11 @@ def resample(
       interpolation between the nearest values on either side. Works in
       both directions.
 
-    Target timestamps are whole multiples of ``target`` after
-    1970-01-01 00:00 UTC. For sums and means the input covers
+    Target timestamps lie on the grid of ``target`` on the clock
+    ``utc_offset`` from UTC, so 15-minute or hourly UTC data can become
+    daily totals for Bhutan local days with ``utc_offset`` of six hours.
+    ``target`` may equal ``interval`` with another clock, which moves an
+    instantaneous series to a new grid. For sums and means the input covers
     ``[first, last + interval)``, and every target interval that overlaps
     it gets a row: ``missing`` with NaN if any input row inside it is
     ``missing`` or it reaches outside the input; otherwise the worst
@@ -184,11 +210,13 @@ def resample(
 
     Returns:
         The resampled table and ``Step("resample", {"from": ..., "to": ...,
-        "kind": ...}, changed=<rows in output>)``.
+        "kind": ..., "utc_offset": ...}, changed=<rows in output>)``.
 
     Raises:
         ValueError: For a sum or mean when ``target`` is not a whole multiple
-            of ``interval``, including any refinement; or if ``frame`` is
-            not regular.
+            of ``interval``, including any refinement, or when a target
+            timestamp would fall inside an input interval rather than at its
+            start (daily totals at +05:45 cannot be made from hourly UTC
+            data); or if ``frame`` is not regular.
     """
     raise NotImplementedError

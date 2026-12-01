@@ -56,6 +56,17 @@ class TestFacts:
     def test_every_variable_has_an_api_name(self, om):
         assert {v.name for v in om.variables} == set(API_NAMES)
 
+    def test_interval_and_fill_gap(self, om):
+        assert om.interval == timedelta(hours=1)
+        assert om.max_fill_gap == timedelta(hours=3)
+
+    def test_step_limits_are_hourly_and_name_known_variables(self, om):
+        assert dict(om.step_limits) == {"temp_2m": 10.0, "wind_speed_10m": 20.0, "wind_speed_100m": 25.0}
+        assert set(om.step_limits) <= {v.name for v in om.variables}
+
+    def test_variable_descriptions_do_not_assume_an_interval(self, om):
+        assert all("hour" not in v.description.lower() for v in om.variables)
+
 
 class TestConvention:
     @pytest.mark.parametrize("var", ["temp_2m", "wind_speed_10m", "wind_speed_100m", "wind_direction_100m", "cloud_cover"])
@@ -66,8 +77,11 @@ class TestConvention:
     @pytest.mark.parametrize("var", ["ghi", "dni", "dhi", "precipitation"])
     def test_means_and_sums_are_end_labelled(self, om, var):
         conv = om.convention_for(var)
-        assert conv.label is Label.END and conv.step == timedelta(hours=1)
+        assert conv.label is Label.END
         assert conv.utc_offset == timedelta(0)
+
+    def test_every_variable_shares_the_utc_grid(self, om):
+        assert {om.convention_for(v.name).utc_offset for v in om.variables} == {timedelta(0)}
 
     def test_unknown(self, om):
         with pytest.raises(AdapterError):

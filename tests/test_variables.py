@@ -15,7 +15,11 @@ class TestKind:
 class TestVariable:
     def test_defaults(self):
         v = Variable("load", "MW", Kind.MEAN)
-        assert v.description == "" and v.valid_range is None and v.max_step_change is None
+        assert v.description == "" and v.valid_range is None
+
+    def test_no_interval_dependent_fields(self):
+        fields = set(Variable.__dataclass_fields__)
+        assert fields == {"name", "unit", "kind", "description", "valid_range"}
 
     @pytest.mark.parametrize("name", ["Load", "1load", "_load", "load-mw", "load mw", ""])
     def test_bad_names(self, name):
@@ -56,7 +60,7 @@ class TestVariableCatalogue:
 
     def test_identical_definition_is_noop(self):
         cat = VariableCatalogue([TEMP])
-        cat.register(Variable(*[getattr(TEMP, f) for f in ("name", "unit", "kind", "description", "valid_range", "max_step_change")]))
+        cat.register(Variable(*[getattr(TEMP, f) for f in ("name", "unit", "kind", "description", "valid_range")]))
         assert len(cat) == 1
 
     def test_clash_shows_both(self):

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -24,9 +24,15 @@ THIMPHU = Site("thimphu", 27.47, 89.64, None, "Asia/Thimphu", ("bhutan",))
 OPEN_LICENCE = Licence("CC BY 4.0", "https://example.org/open", "Data by Example", True)
 NC_LICENCE = Licence("CC BY-NC 4.0", "https://example.org/nc", "Data by Other", False)
 
-TEMP = Variable("temp_2m", "degC", Kind.INSTANTANEOUS, "Air temperature at 2 m", (-90.0, 60.0), 10.0)
-GHI = Variable("ghi", "W/m2", Kind.MEAN, "Global horizontal irradiance", (0.0, 1500.0), None)
-RAIN = Variable("precipitation", "mm", Kind.SUM, "Precipitation in the hour", (0.0, 500.0), None)
+TEMP = Variable("temp_2m", "degC", Kind.INSTANTANEOUS, "Air temperature at 2 m", (-90.0, 60.0))
+GHI = Variable("ghi", "W/m2", Kind.MEAN, "Global horizontal irradiance", (0.0, 1500.0))
+RAIN = Variable("precipitation", "mm", Kind.SUM, "Precipitation over the interval", (0.0, 2000.0))
+
+H = timedelta(hours=1)
+DAY = timedelta(days=1)
+Q = timedelta(minutes=15)
+BT = timedelta(hours=6)
+"""Bhutan standard time, UTC+6: local midnight is 18:00 UTC the day before."""
 
 
 def ts(text: str) -> pd.Timestamp:

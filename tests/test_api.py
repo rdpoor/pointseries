@@ -21,7 +21,10 @@ from pointseries.sites import SiteError
 from pointseries.timeconv import TimeConventionError
 from pointseries.variables import Kind, Variable
 from tests.adapters.dummy import URL, DummyAdapter
-from tests.helpers import GELEPHU, NC_LICENCE, THIMPHU, grid, qualities, times, ts, values
+from pointseries.adapters.files import FileAdapter
+from pointseries.provenance import Licence
+from pointseries.timeconv import Label, TimeConvention
+from tests.helpers import BT, GELEPHU, NC_LICENCE, RAIN, THIMPHU, grid, qualities, times, ts, values
 
 DAY = timedelta(days=1)
 H = timedelta(hours=1)
@@ -427,7 +430,7 @@ class TestFrame:
         temp = h.frame[("gelephu", "temp_2m", "dummy")]
         assert list(temp) == [20.0, 20.0]  # instantaneous: the value at midnight
         assert h.manifests[0].steps[-1].name == "resample"
-        assert h.manifests[0].steps[-1].params == {"from": "PT1H", "to": "P1D", "kind": "mean"}
+        assert h.manifests[0].steps[-1].params == {"from": "PT1H", "to": "P1D", "kind": "mean", "utc_offset": "+00:00"}
 
     def test_provenance_and_attributions(self, stocked):
         h = stocked.frame([TEMP_COL, GHI_COL], "2024-01-01", "2024-01-03")
@@ -473,3 +476,103 @@ class TestFrame:
     def test_unknown_series(self, stocked):
         with pytest.raises(KeyError):
             stocked.frame([("dummy", "gelephu", "dni")], "2024-01-01", "2024-01-02")
+
+
+RAIN_COL = ("nchm_rain", "gelephu", "precipitation")
+STATION_TERMS = Licence("Research only", "https://example.org/station", "Rainfall courtesy of the station", False)
+
+
+def daily_station(tmp_path) -> FileAdapter:
+    """Daily rainfall for Bhutan local days 1 to 3 January 2024; 2 January is blank."""
+    path = tmp_path / "rain.csv"
+    path.write_text("Date,Rainfall (mm)\n2024-01-01,5\n2024-01-02,\n2024-01-03,7.5\n")
+    return FileAdapter(
+        "nchm_rain",
+        path,
+        site=GELEPHU,
+        time_column="Date",
+        columns={"Rainfall (mm)": ("precipitation", "mm")},
+        variables=[RAIN],
+        time_convention=TimeConvention(utc_offset=BT, label=Label.START),
+        licence=STATION_TERMS,
+        interval=DAY,
+        max_fill_gap=2 * DAY,
+    )
+
+
+class RainyDummy(DummyAdapter):
+    """The dummy endpoint, declaring the shared rainfall variable too, so sessions can mix it with the station."""
+
+    name = "dummy_rainy"
+    variables = DummyAdapter.variables + (RAIN,)
+
+
+@pytest.fixture
+def mixed(make, tmp_path):
+    """A session holding hourly UTC dummy data and the daily local-day station file."""
+    ps = make(DummyAdapter(), daily_station(tmp_path))
+    ps.fetch("dummy", "gelephu", ["temp_2m", "ghi"], "2024-01-01", "2024-01-03")
+    ps.fetch("nchm_rain", "gelephu", ["precipitation"], "2024-01-01", "2024-01-04")
+    return ps
+
+
+class TestIntervals:
+    def test_fetch_widens_to_the_sources_grid(self, mixed):
+        rows_ = mixed.series(*RAIN_COL)
+        assert times(rows_) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00"), ts("2024-01-02 18:00"), ts("2024-01-03 18:00")]
+        assert values(rows_) == [5.0, None, 7.5, None]
+        assert qualities(rows_) == ["ok", "missing", "ok", "missing"]
+
+    def test_stored_regularize_step_records_the_grid(self, mixed):
+        step = mixed.manifest(*RAIN_COL).steps[0]
+        assert step.name == "regularize"
+        assert step.params == {"interval": "P1D", "utc_offset": "+06:00"}
+
+    def test_daily_frame_at_the_columns_own_interval(self, mixed):
+        h = mixed.frame([RAIN_COL], "2024-01-01", "2024-01-04", utc_offset=BT)
+        assert list(h.frame.index) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00"), ts("2024-01-02 18:00")]
+        col = ("gelephu", "precipitation", "nchm_rain")
+        assert list(h.frame[col]) == [5.0, pytest.approx(6.25), 7.5]
+        assert list(h.quality[col]) == ["ok", "filled", "ok"]
+        assert "resample" not in [s.name for s in h.manifests[0].steps]
+
+    def test_local_days_cannot_become_utc_days(self, mixed):
+        with pytest.raises(ValueError) as info:
+            mixed.frame([RAIN_COL], "2024-01-01", "2024-01-04")
+        assert "nchm_rain" in str(info.value)
+
+    def test_start_off_the_frames_grid(self, mixed):
+        with pytest.raises(ValueError):
+            mixed.frame([RAIN_COL], "2024-01-01T00:00Z", "2024-01-03T18:00Z", utc_offset=BT)
+
+    def test_mixed_intervals_need_an_interval(self, mixed):
+        with pytest.raises(ValueError):
+            mixed.frame([RAIN_COL, GHI_COL], "2024-01-01", "2024-01-03", utc_offset=BT)
+
+    def test_hourly_utc_resampled_into_local_days(self, mixed):
+        h = mixed.frame([RAIN_COL, GHI_COL], "2024-01-01", "2024-01-03", interval=DAY, utc_offset=BT)
+        assert list(h.frame.index) == [ts("2023-12-31 18:00"), ts("2024-01-01 18:00")]
+        rain = h.frame[("gelephu", "precipitation", "nchm_rain")]
+        assert rain.iloc[0] == 5.0 and np.isnan(rain.iloc[1])  # a gap at the edge of the range is not filled
+        ghi = h.frame[("gelephu", "ghi", "dummy")]
+        assert np.isnan(ghi.iloc[0])  # its first six hours were never fetched
+        assert ghi.iloc[1] == pytest.approx(400.0)
+        assert list(h.quality[("gelephu", "ghi", "dummy")]) == ["missing", "ok"]
+        assert h.manifests[1].steps[-1].params == {"from": "PT1H", "to": "P1D", "kind": "mean", "utc_offset": "+06:00"}
+
+    def test_same_timestamps_need_no_resample(self, mixed):
+        h = mixed.frame([TEMP_COL], "2024-01-01T06:00+06:00", "2024-01-03T06:00+06:00", utc_offset=BT)
+        assert list(h.frame.index) == list(grid("2024-01-01", 48))
+        assert "resample" not in [s.name for s in h.manifests[0].steps]
+
+    def test_plain_dates_read_on_the_frames_clock(self, mixed):
+        h = mixed.frame([TEMP_COL], "2024-01-02", "2024-01-03", utc_offset=BT)
+        assert h.frame.index[0] == ts("2024-01-01 18:00") and len(h.frame) == 24
+
+    def test_shared_variable_across_intervals(self, make, tmp_path):
+        ps = make(RainyDummy(), daily_station(tmp_path))
+        assert ps.catalogue().get("precipitation") == RAIN
+
+    def test_climatology_reads_months_on_the_sources_clock(self, mixed):
+        h = mixed.frame([RAIN_COL], "2024-01-01", "2024-01-04", utc_offset=BT, climatology=True)
+        assert h.manifests[0].steps[-1].params == {"min_years": 3, "utc_offset": "+06:00"}

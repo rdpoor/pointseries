@@ -25,7 +25,9 @@ reaching into the last 90 days are provisional.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -55,7 +57,12 @@ API_NAMES: dict[str, str] = {
 
 
 class OpenMeteoArchive(Adapter):
-    """Adapter for Open-Meteo's historical weather API (free tier)."""
+    """Adapter for Open-Meteo's historical weather API (free tier).
+
+    It stores the hourly series. Daily or other coarser series come from
+    ``PointSeries.frame`` resampling them, so one download serves every
+    interval a project asks for.
+    """
 
     name: ClassVar[str] = "open_meteo_archive"
     version: ClassVar[str] = "1"
@@ -75,16 +82,19 @@ class OpenMeteoArchive(Adapter):
     max_span: ClassVar[timedelta | None] = timedelta(days=366)
     max_fill_gap: ClassVar[timedelta] = timedelta(hours=3)
     provisional_age: ClassVar[timedelta | None] = timedelta(days=90)
+    step_limits: ClassVar[Mapping[str, float]] = MappingProxyType(
+        {"temp_2m": 10.0, "wind_speed_10m": 20.0, "wind_speed_100m": 25.0}
+    )
     variables: ClassVar[tuple[Variable, ...]] = (
-        Variable("temp_2m", "degC", Kind.INSTANTANEOUS, "Air temperature at 2 m", (-90.0, 60.0), 10.0),
-        Variable("ghi", "W/m2", Kind.MEAN, "Global horizontal irradiance", (0.0, 1500.0), None),
-        Variable("dni", "W/m2", Kind.MEAN, "Direct normal irradiance", (0.0, 1500.0), None),
-        Variable("dhi", "W/m2", Kind.MEAN, "Diffuse horizontal irradiance", (0.0, 1000.0), None),
-        Variable("wind_speed_10m", "m/s", Kind.INSTANTANEOUS, "Wind speed at 10 m", (0.0, 100.0), 20.0),
-        Variable("wind_speed_100m", "m/s", Kind.INSTANTANEOUS, "Wind speed at 100 m", (0.0, 120.0), 25.0),
-        Variable("wind_direction_100m", "deg", Kind.INSTANTANEOUS, "Wind direction at 100 m, from", (0.0, 360.0), None),
-        Variable("precipitation", "mm", Kind.SUM, "Precipitation in the hour", (0.0, 500.0), None),
-        Variable("cloud_cover", "%", Kind.INSTANTANEOUS, "Total cloud cover", (0.0, 100.0), None),
+        Variable("temp_2m", "degC", Kind.INSTANTANEOUS, "Air temperature at 2 m", (-90.0, 60.0)),
+        Variable("ghi", "W/m2", Kind.MEAN, "Global horizontal irradiance", (0.0, 1500.0)),
+        Variable("dni", "W/m2", Kind.MEAN, "Direct normal irradiance", (0.0, 1500.0)),
+        Variable("dhi", "W/m2", Kind.MEAN, "Diffuse horizontal irradiance", (0.0, 1000.0)),
+        Variable("wind_speed_10m", "m/s", Kind.INSTANTANEOUS, "Wind speed at 10 m", (0.0, 100.0)),
+        Variable("wind_speed_100m", "m/s", Kind.INSTANTANEOUS, "Wind speed at 100 m", (0.0, 120.0)),
+        Variable("wind_direction_100m", "deg", Kind.INSTANTANEOUS, "Wind direction at 100 m, from", (0.0, 360.0)),
+        Variable("precipitation", "mm", Kind.SUM, "Precipitation over the interval", (0.0, 2000.0)),
+        Variable("cloud_cover", "%", Kind.INSTANTANEOUS, "Total cloud cover", (0.0, 100.0)),
     )
 
     def convention_for(self, variable: str) -> TimeConvention:

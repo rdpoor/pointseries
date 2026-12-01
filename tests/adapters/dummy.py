@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -31,6 +33,9 @@ class DummyAdapter(Adapter):
     version: ClassVar[str] = "1"
     licence: ClassVar[Licence] = OPEN_LICENCE
     time_convention: ClassVar[TimeConvention] = TimeConvention()
+    interval: ClassVar[timedelta] = timedelta(hours=1)
+    max_fill_gap: ClassVar[timedelta] = timedelta(hours=3)
+    step_limits: ClassVar[Mapping[str, float]] = MappingProxyType({"temp_2m": 10.0})
     variables: ClassVar[tuple[Variable, ...]] = (TEMP, GHI)
 
     def request_description(self, request: FetchRequest) -> dict[str, Any]:
