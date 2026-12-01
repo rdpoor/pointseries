@@ -78,6 +78,7 @@ class Server:
     omit: set[str] = field(default_factory=set)                   # timestamps left out of the body
     override: dict[tuple[str, str], float] = field(default_factory=dict)
     fail_starts: set[str] = field(default_factory=set)            # request starts answered with 404
+    garbage_starts: set[str] = field(default_factory=set)         # request starts answered with a 200 that is not JSON
     calls: list[dict[str, str]] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -87,6 +88,8 @@ class Server:
         start = pd.Timestamp(params["start"])
         if start.strftime("%Y-%m-%d") in self.fail_starts:
             return httpx.Response(404)
+        if start.strftime("%Y-%m-%d") in self.garbage_starts:
+            return httpx.Response(200, content=b"<html>Service busy</html>")
         times_ = pd.date_range(start, pd.Timestamp(params["end"]), freq="1h", inclusive="left")
         keys = [t.strftime("%Y-%m-%dT%H:%M") for t in times_]
         keep = [k for k in keys if k not in self.omit]
@@ -313,6 +316,41 @@ class TestFetch:
         server.fail_starts = set()
         retry = ps.fetch("dummy_daily", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
         assert retry.requests == 1 and retry.ok
+
+    def test_unparseable_response_is_quarantined(self, make, server, tmp_path):
+        server.garbage_starts = {"2024-01-02"}
+        ps = make(DailyDummy())
+        report = ps.fetch("dummy_daily", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert (report.requests, report.fetched) == (3, 3)
+        assert len(report.failed) == 1 and not report.ok
+        req, err = report.failed[0]
+        assert req.start == ts("2024-01-02")
+        moved = list((tmp_path / "data" / "quarantine" / "dummy_daily").glob("*.bin"))
+        assert len(moved) == 1 and moved[0].read_bytes() == b"<html>Service busy</html>"
+        assert any(str(moved[0]) in note for note in getattr(err, "__notes__", []))
+        assert len(list(RawCache(tmp_path / "data").records("dummy_daily"))) == 2
+        assert len(day_rows(ps, dataset="dummy_daily")) == 48
+
+        server.garbage_starts = set()
+        retry = ps.fetch("dummy_daily", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-04")
+        assert (retry.requests, retry.fetched, retry.from_cache) == (1, 1, 0) and retry.ok
+        assert len(day_rows(ps, dataset="dummy_daily")) == 72
+
+    def test_bad_bytes_already_cached_are_quarantined(self, make, server, tmp_path):
+        ps = make()
+        adapter = ps.adapter("dummy")
+        req = adapter.plan(GELEPHU, ("temp_2m",), ts("2024-01-01"), ts("2024-01-02"))[0]
+        cache = RawCache(tmp_path / "data")
+        cache.put("dummy", adapter.request_description(req), b"truncated {")
+        report = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert (report.from_cache, report.fetched, len(report.failed)) == (1, 0, 1)
+        assert server.calls == []
+        assert not cache.has("dummy", adapter.request_description(req))
+        assert len(list((tmp_path / "data" / "quarantine" / "dummy").glob("*.json"))) == 1
+
+        again = ps.fetch("dummy", "gelephu", ["temp_2m"], "2024-01-01", "2024-01-02")
+        assert (again.from_cache, again.fetched) == (0, 1) and again.ok
+        assert len(day_rows(ps)) == 24
 
     def test_wait_too_long_stops_the_run(self, make, server):
         ps = make(LimitedDummy())

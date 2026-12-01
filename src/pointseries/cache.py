@@ -12,7 +12,10 @@ Rules:
   the exception: the adapter passes a ``vintage`` (the fetch date) for
   those requests, which gives each revision its own key.
 * **Write-once.** Putting different bytes under an existing key raises
-  ``CacheConflict``. Putting the same bytes again is a no-op.
+  ``CacheConflict``. Putting the same bytes again is a no-op. The one way
+  to clear a key is ``quarantine``, for bytes that turn out to be
+  unusable, such as an error page served with status 200: it moves them
+  aside, with the reason, so the next fetch asks the source again.
 * **Atomic.** Bytes go to a temporary file in the same directory, are
   checked against their hash, then renamed into place. The sidecar JSON is
   written the same way, after the data. A data file without a sidecar
@@ -25,6 +28,8 @@ Layout under ``root``::
 
     raw/<source>/<key[:2]>/<key>.bin    the bytes
     raw/<source>/<key[:2]>/<key>.json   the sidecar: a RawRecord
+    quarantine/<source>/<key>-<when>.bin    bytes moved aside
+    quarantine/<source>/<key>-<when>.json   their sidecar, plus why and when
 """
 
 from __future__ import annotations
@@ -245,6 +250,62 @@ class RawCache:
         if not (data_path.is_file() and side_path.is_file()):
             raise CacheMiss(f"{source}: nothing cached for key {key}")
         return self._load(data_path, side_path)
+
+    def quarantine(
+        self,
+        source: str,
+        request: Mapping[str, Any],
+        vintage: date | None = None,
+        *,
+        reason: str,
+        at: datetime | None = None,
+    ) -> Path:
+        """Move a stored response out of the cache so the request is fetched again.
+
+        For bytes that are unusable, such as a response that cannot be
+        parsed. The bytes and their sidecar move to
+        ``root/quarantine/<source>/``, named ``<key>-<when>`` where
+        ``<when>`` is ``at`` in UTC as ``YYYYMMDDTHHMMSSffffffZ`` (with
+        ``-2``, ``-3`` and so on added if that name is taken). The moved
+        sidecar keeps every field and gains ``reason`` and
+        ``quarantined_at``. The sidecar moves first, so the key reads as
+        absent from that moment. Afterwards ``has`` is false, ``records``
+        no longer lists the file, and ``put`` stores fresh bytes under the
+        key.
+
+        Args:
+            reason: Why the bytes were moved, kept in the sidecar.
+            at: When. Defaults to now. Must be timezone-aware.
+
+        Returns:
+            The new path of the bytes.
+
+        Raises:
+            CacheMiss: If nothing is stored for this request.
+            ValueError: If ``at`` is naive.
+        """
+        if at is None:
+            at = datetime.now(UTC)
+        elif at.tzinfo is None:
+            raise ValueError(f"at {at} has no time zone")
+        at = at.astimezone(UTC)
+        record = self.record(source, request, vintage)
+        data_path, side_path = self._paths(source, record.key)
+        folder = self.root / "quarantine" / source
+        folder.mkdir(parents=True, exist_ok=True)
+        base = f"{record.key}-{at.strftime('%Y%m%dT%H%M%S%fZ')}"
+        name, n = base, 1
+        while (folder / f"{name}.bin").exists() or (folder / f"{name}.json").exists():
+            n += 1
+            name = f"{base}-{n}"
+        doc = json.loads(side_path.read_text(encoding="utf-8"))
+        doc["reason"] = reason
+        doc["quarantined_at"] = at.isoformat()
+        _write_atomic(folder / f"{name}.json", json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8"))
+        side_path.unlink()
+        moved = folder / f"{name}.bin"
+        os.replace(data_path, moved)
+        return moved
 
     def records(self, source: str | None = None) -> Iterator[RawRecord]:
         """Yield every complete record, or only those for ``source``.

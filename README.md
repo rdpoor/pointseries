@@ -87,7 +87,9 @@ h.attributions() # text to put under a figure
 ```
 
 Running the same `fetch` again sends nothing: the store already holds the
-data.
+data. A response that can't be parsed, such as an error page sent with
+status 200, is moved to `data/quarantine/` with the error beside it, and
+listed in `report.failed`; the next `fetch` asks the source again.
 
 The same stored data can be handed off at a coarser interval, here daily
 values over Bhutan local days:
@@ -275,7 +277,7 @@ src/pointseries/
   ratelimit.py       multi-window RateLimiter with a persisted call log
   retry.py           RetryPolicy: what to retry, how long to wait
   http.py            HttpClient: sync httpx, limiter + retry + timeout
-  cache.py           RawCache: write-once, atomic, keyed by request
+  cache.py           RawCache: write-once, atomic, keyed by request; quarantine
   store.py           CleanStore: Parquet per series and year
   provenance.py      Licence, Manifest, check_licences, provenance_table
   clean.py           regularize, checks, gap fills, resample

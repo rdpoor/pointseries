@@ -176,3 +176,71 @@ class TestRawCache:
         assert list(cache.records()) == expected
         assert list(cache.records("a_src")) == [r for r in expected if r.source == "a_src"]
         assert list(cache.records("nothing")) == []
+
+
+class TestQuarantine:
+    AT = utc("2026-12-01T14:30:05.123456")
+
+    @pytest.fixture
+    def cache(self, tmp_path):
+        c = RawCache(tmp_path)
+        c.put("src", REQ, b"<html>error</html>", fetched_at=utc("2026-12-01T14:00:00"))
+        return c
+
+    def test_moves_bytes_and_sidecar(self, cache, tmp_path):
+        key = request_key("src", REQ)
+        moved = cache.quarantine("src", REQ, reason="not JSON", at=self.AT)
+        assert moved == tmp_path / "quarantine" / "src" / f"{key}-20261201T143005123456Z.bin"
+        assert moved.read_bytes() == b"<html>error</html>"
+        assert not (tmp_path / "raw" / "src" / key[:2] / f"{key}.bin").exists()
+        assert not (tmp_path / "raw" / "src" / key[:2] / f"{key}.json").exists()
+
+    def test_sidecar_keeps_fields_and_adds_why(self, cache):
+        moved = cache.quarantine("src", REQ, reason="not JSON", at=self.AT)
+        doc = json.loads(moved.with_suffix(".json").read_text())
+        assert doc["key"] == request_key("src", REQ)
+        assert doc["sha256"] == hashlib.sha256(b"<html>error</html>").hexdigest()
+        assert doc["request"] == REQ and doc["source"] == "src"
+        assert doc["fetched_at"] == "2026-12-01T14:00:00+00:00"
+        assert doc["reason"] == "not JSON"
+        assert datetime.fromisoformat(doc["quarantined_at"]) == self.AT
+
+    def test_key_is_free_again(self, cache):
+        cache.quarantine("src", REQ, reason="not JSON", at=self.AT)
+        assert not cache.has("src", REQ)
+        assert list(cache.records()) == []
+        with pytest.raises(CacheMiss):
+            cache.get("src", REQ)
+        record = cache.put("src", REQ, b'{"ok": true}')
+        assert cache.get("src", REQ) == b'{"ok": true}' and record.size == 12
+
+    def test_same_moment_twice_gets_distinct_names(self, cache):
+        first = cache.quarantine("src", REQ, reason="one", at=self.AT)
+        cache.put("src", REQ, b"<html>again</html>")
+        second = cache.quarantine("src", REQ, reason="two", at=self.AT)
+        assert first != second and first.exists() and second.exists()
+        assert second.name.endswith("Z-2.bin")
+        assert json.loads(second.with_suffix(".json").read_text())["reason"] == "two"
+
+    def test_vintage(self, tmp_path):
+        c = RawCache(tmp_path)
+        c.put("src", REQ, b"x", vintage=date(2026, 11, 30))
+        c.put("src", REQ, b"y")
+        c.quarantine("src", REQ, date(2026, 11, 30), reason="bad", at=self.AT)
+        assert not c.has("src", REQ, date(2026, 11, 30))
+        assert c.has("src", REQ)
+
+    def test_default_time_is_now(self, cache):
+        before = datetime.now(timezone.utc)
+        moved = cache.quarantine("src", REQ, reason="bad")
+        when = datetime.fromisoformat(json.loads(moved.with_suffix(".json").read_text())["quarantined_at"])
+        assert before <= when <= datetime.now(timezone.utc)
+
+    def test_nothing_stored(self, tmp_path):
+        with pytest.raises(CacheMiss):
+            RawCache(tmp_path).quarantine("src", REQ, reason="bad")
+
+    def test_naive_time(self, cache):
+        with pytest.raises(ValueError):
+            cache.quarantine("src", REQ, reason="bad", at=datetime(2026, 12, 1, 14, 30))
+        assert cache.has("src", REQ)

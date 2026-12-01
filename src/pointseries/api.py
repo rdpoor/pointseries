@@ -297,7 +297,12 @@ class PointSeries:
            grid over the request's span, so intervals the source skipped are
            stored as ``missing`` and not asked for again. A variable with no
            rows at all in a response stores nothing, so that range is asked
-           for again next time.
+           for again next time. A response that cannot be parsed, or whose
+           rows cannot be put on the grid, is quarantined
+           (``RawCache.quarantine``, under ``root/quarantine/``) whether it
+           came from the source or the cache, so the next run fetches it
+           afresh; the request is recorded as failed, and the error carries
+           a note naming where the bytes went.
         5. For each variable, merge the new rows with the stored series (new
            rows replace stored rows at the same times), run the range check
            the variable defines and the step-change check the adapter's
@@ -381,6 +386,14 @@ class PointSeries:
                         rows.reset_index(drop=True), interval, start=request.start, end=request.end, utc_offset=offset
                     )
             except (AdapterError, ValueError) as exc:
+                moved = self._cache.quarantine(
+                    adapter.name,
+                    description,
+                    vintage,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    at=now.to_pydatetime(),
+                )
+                exc.add_note(f"raw response moved to {moved}")
                 report.failed.append((request, exc))
                 continue
             ref = RawRef(record.key, record.sha256, record.request, record.fetched_at, record.vintage)
