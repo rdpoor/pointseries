@@ -199,7 +199,14 @@ def resample(
     ``utc_offset`` from UTC, so 15-minute or hourly UTC data can become
     daily totals for Bhutan local days with ``utc_offset`` of six hours.
     ``target`` may equal ``interval`` with another clock, which moves an
-    instantaneous series to a new grid. For sums and means the input covers
+    instantaneous series to a new grid.
+
+    Sums and means are never split: every boundary of the target grid must
+    be a boundary of the input grid, so each target interval holds whole
+    input intervals. That needs ``target`` to be a whole multiple of
+    ``interval`` and the two grids to line up. 105-minute data can become
+    weekly (96 intervals a week) but not daily (13.7 a day). For sums and
+    means the input covers
     ``[first, last + interval)``, and every target interval that overlaps
     it gets a row: ``missing`` with NaN if any input row inside it is
     ``missing`` or it reaches outside the input; otherwise the worst
@@ -214,9 +221,9 @@ def resample(
 
     Raises:
         ValueError: For a sum or mean when ``target`` is not a whole multiple
-            of ``interval``, including any refinement, or when a target
-            timestamp would fall inside an input interval rather than at its
-            start (daily totals at +05:45 cannot be made from hourly UTC
-            data); or if ``frame`` is not regular.
+            of ``interval``, including any refinement (105 minutes to one
+            day), or when a target timestamp would fall inside an input
+            interval rather than at its start (daily totals at +05:45 cannot
+            be made from hourly UTC data); or if ``frame`` is not regular.
     """
     raise NotImplementedError

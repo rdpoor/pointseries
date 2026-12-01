@@ -221,6 +221,8 @@ class TestGrid:
             ("2024-01-01 05:15", H, timedelta(hours=5, minutes=45)),
             ("2024-01-01 05:00", DAY, timedelta(hours=-5)),
             ("1969-12-31 23:00", H, timedelta(0)),
+            ("2024-01-01 00:15", timedelta(minutes=105), timedelta(0)),
+            ("2024-01-04 00:00", timedelta(minutes=105), timedelta(0)),
         ],
     )
     def test_on_grid(self, time, interval, offset):
@@ -234,6 +236,7 @@ class TestGrid:
             ("2024-01-01 06:00", DAY, timedelta(0)),
             ("2024-01-01 00:00", DAY, BT),
             ("2024-01-01 05:00", H, timedelta(hours=5, minutes=45)),
+            ("2024-01-01 00:00", timedelta(minutes=105), timedelta(0)),
         ],
     )
     def test_off_grid(self, time, interval, offset):
@@ -273,7 +276,7 @@ class TestGrid:
 
     @given(
         minutes=st.integers(min_value=-10_000_000, max_value=10_000_000),
-        step=st.sampled_from([Q, H, DAY, timedelta(minutes=10), timedelta(days=7)]),
+        step=st.sampled_from([Q, H, DAY, timedelta(minutes=10), timedelta(minutes=105), timedelta(days=7)]),
         offset_minutes=st.integers(min_value=-14 * 60, max_value=14 * 60),
     )
     def test_floor_and_ceil_bracket_the_time(self, minutes, step, offset_minutes):

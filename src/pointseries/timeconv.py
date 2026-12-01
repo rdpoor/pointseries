@@ -22,7 +22,9 @@ midnight, 1 January 1970, on a clock a fixed offset from UTC (see
 ``on_grid``). An hourly UTC source sits on the hour. Daily totals for local
 days in Bhutan (UTC+6) start at local midnight, which is 18:00 UTC the day
 before. Hourly readings in Nepal time (UTC+5:45) sit at a quarter past each
-UTC hour.
+UTC hour. An interval that does not divide a day, such as 105 minutes, is
+counted from the same origin, so its grid drifts through the hours of the
+day and lines up with midnight again only every 7 days (96 intervals).
 """
 
 from __future__ import annotations

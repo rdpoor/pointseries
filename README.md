@@ -120,8 +120,10 @@ d = ps.frame(columns, "2015-01-01", "2025-01-01",
   Its values sit on a grid of that interval, counted from midnight on the
   source's own clock. Hourly UTC data sits on the hour; daily totals for
   Bhutan local days sit at 18:00 UTC, because local midnight is 18:00 UTC
-  the day before. Calendar months and years are not fixed lengths and are
-  not supported yet.
+  the day before. An interval that does not divide a day, such as 105
+  minutes, is also counted from midnight on 1 January 1970, so its readings
+  must fall on that grid. Calendar months and years are not fixed lengths
+  and are not supported yet.
 - **Quality.** Every value carries one flag, best to worst: `ok`,
   `suspect_range`, `suspect_step`, `filled`, `climatology`, `missing`.
   Suspect values keep their numbers. Nothing is deleted.
@@ -141,14 +143,24 @@ differently without either one changing the store.
 
 `frame` hands off at the columns' own interval unless you pass `interval`.
 Columns with different intervals need one, such as 15-minute load beside
-hourly weather. Sums and means can only get coarser: 15-minute load can
-become hourly or daily, but hourly weather cannot become 15-minute weather
-except for instantaneous variables, which interpolate. A daily frame needs
-a clock: `utc_offset=timedelta(hours=6)` gives Bhutan days, the default
-gives UTC days. A series stored in local days cannot be handed off in UTC
-days, because each local day straddles two UTC days, and `frame` says so
-rather than guessing. Instantaneous values are sampled, not averaged: a
-daily frame of temperature holds the reading at the start of each day.
+hourly weather. A daily frame needs a clock: `utc_offset=timedelta(hours=6)`
+gives Bhutan days, the default gives UTC days.
+
+Sums and means follow one rule: every boundary of the frame's grid must
+also be a boundary of the stored grid, so each frame interval holds whole
+stored intervals and nothing is split. That means the frame's interval is
+a whole multiple of the stored one, and the two grids line up. 15-minute
+load can become hourly or daily (4 or 96 intervals). Hourly weather cannot
+become 15-minute weather. Local days cannot become UTC days, because each
+local day straddles two UTC days. A 105-minute series cannot become daily,
+because 1,440 / 105 = 13.7 and on six days in seven one interval
+straddles midnight; it can become weekly, because 7 × 1,440 / 105 = 96. `frame`
+raises an error naming the column rather than split an interval and guess
+how its total divides.
+
+Instantaneous values are readings, so they interpolate onto any grid
+instead, finer or coarser. They are sampled, not averaged: a daily frame
+of temperature holds the reading at the start of each day.
 
 ### Filling gaps
 

@@ -277,9 +277,10 @@ class PointSeries:
                 ``start`` is not before ``end``; either is off the frame's
                 grid; ``interval`` is ``None`` and the columns' native
                 intervals differ; or a sum or mean column cannot be
-                resampled onto the frame's grid because its intervals do not
-                fit inside the frame's (daily values for local days cannot
-                become daily values for UTC days). The message names the
+                resampled onto the frame's grid because some frame boundary
+                is not one of its boundaries, as ``pointseries.clean.resample``
+                requires (local days cannot become UTC days, and 105-minute
+                intervals cannot become days). The message names the
                 column.
             KeyError: If a column names a series the store does not hold.
         """

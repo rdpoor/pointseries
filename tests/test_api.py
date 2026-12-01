@@ -576,3 +576,54 @@ class TestIntervals:
     def test_climatology_reads_months_on_the_sources_clock(self, mixed):
         h = mixed.frame([RAIN_COL], "2024-01-01", "2024-01-04", utc_offset=BT, climatology=True)
         assert h.manifests[0].steps[-1].params == {"min_years": 3, "utc_offset": "+06:00"}
+
+
+LOAD_105_COL = ("feeder_105", "gelephu", "load")
+
+
+def feeder_105(tmp_path) -> FileAdapter:
+    """Mean load every 105 minutes in UTC, from 00:15 on 1 January 2024 (on the 105-minute grid)."""
+    times_ = pd.date_range(ts("2024-01-01 00:15"), periods=40, freq="105min")
+    lines = ["Timestamp,Load (MW)"] + [f"{t:%Y-%m-%d %H:%M},{10 + i % 3}" for i, t in enumerate(times_)]
+    path = tmp_path / "feeder_105.csv"
+    path.write_text("\n".join(lines) + "\n")
+    return FileAdapter(
+        "feeder_105",
+        path,
+        site=GELEPHU,
+        time_column="Timestamp",
+        columns={"Load (MW)": ("load", "MW")},
+        variables=[Variable("load", "MW", Kind.MEAN, "Feeder load", (0.0, 500.0))],
+        time_convention=TimeConvention(),
+        licence=STATION_TERMS,
+        interval=timedelta(minutes=105),
+        max_fill_gap=timedelta(hours=4),
+    )
+
+
+class TestIntervalsThatDoNotDivideADay:
+    @pytest.fixture
+    def ps(self, make, tmp_path):
+        ps = make(feeder_105(tmp_path))
+        ps.fetch("feeder_105", "gelephu", ["load"], "2024-01-01", "2024-01-04")
+        return ps
+
+    def test_stored_on_its_own_grid(self, ps):
+        # fetch widens 1 to 4 January outward to the 105-minute grid: 22:30 UTC on 31 December.
+        rows_ = ps.series(*LOAD_105_COL)
+        assert times(rows_)[:2] == [ts("2023-12-31 22:30"), ts("2024-01-01 00:15")]
+        assert qualities(rows_)[:2] == ["missing", "ok"]
+        assert times(rows_)[-1] == ts("2024-01-03 22:15")
+
+    def test_frame_at_its_own_interval(self, ps):
+        h = ps.frame([LOAD_105_COL], "2024-01-01T00:15Z", "2024-01-02T00:45Z")
+        assert len(h.frame) == 14 and h.frame.index[-1] == ts("2024-01-01 23:00")
+
+    def test_daily_frame_refused_naming_the_column(self, ps):
+        with pytest.raises(ValueError) as info:
+            ps.frame([LOAD_105_COL], "2024-01-01", "2024-01-03", interval=DAY)
+        assert "feeder_105" in str(info.value)
+
+    def test_frame_start_off_its_grid(self, ps):
+        with pytest.raises(ValueError):
+            ps.frame([LOAD_105_COL], "2024-01-01", "2024-01-02")

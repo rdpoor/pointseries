@@ -466,6 +466,33 @@ class TestResample:
         assert values(out) == [1.0, 5.0]
         assert step.changed == 2
 
+    # 105 minutes does not divide a day (1,440 / 105 = 13.7) but does divide a week
+    # (10,080 / 105 = 96). 2024-01-04 00:00 UTC is a Thursday and on the 105-minute grid.
+    def test_105_minute_sum_to_weekly(self):
+        f = make_frame(grid("2024-01-04", 96, "105min"), [1.0] * 96, variable="precipitation", unit="mm")
+        out, step = resample(f, timedelta(minutes=105), timedelta(days=7), Kind.SUM)
+        assert times(out) == [ts("2024-01-04")] and values(out) == [96.0]
+        assert step.params == {"from": "PT1H45M", "to": "P7D", "kind": "sum", "utc_offset": "+00:00"}
+
+    @pytest.mark.parametrize("kind", [Kind.SUM, Kind.MEAN])
+    @pytest.mark.parametrize("target", [H, DAY, timedelta(hours=12)])
+    def test_105_minute_sum_or_mean_refused_where_intervals_would_split(self, kind, target):
+        f = make_frame(grid("2024-01-04", 96, "105min"), [1.0] * 96)
+        with pytest.raises(ValueError):
+            resample(f, timedelta(minutes=105), target, kind)
+
+    def test_105_minute_mean_to_a_whole_multiple(self):
+        f = make_frame(grid("2024-01-04", 4, "105min"), [1.0, 3.0, 5.0, 7.0], variable="load", unit="MW")
+        out, _ = resample(f, timedelta(minutes=105), timedelta(minutes=210), Kind.MEAN)
+        assert times(out) == [ts("2024-01-04 00:00"), ts("2024-01-04 03:30")]
+        assert values(out) == [2.0, 6.0]
+
+    def test_105_minute_instantaneous_to_daily_interpolates(self):
+        f = make_frame(grid("2024-01-04", 96, "105min"), [float(i) for i in range(96)])
+        out, _ = resample(f, timedelta(minutes=105), DAY, Kind.INSTANTANEOUS)
+        assert times(out) == list(grid("2024-01-04", 7, "1D"))
+        assert values(out) == pytest.approx([d * 1440 / 105 for d in range(7)])
+
     def test_daily_mean_from_hourly(self):
         vals = [float(h) for h in range(24)]
         f = make_frame(grid("2024-01-01", 24), vals, variable="ghi", unit="W/m2")
