@@ -18,10 +18,31 @@ capped at ``max_delay``.
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 import httpx
+
+_SECONDS = re.compile(r"\d+\Z")
+
+
+def _read_retry_after(value: str, now: datetime | None) -> float | None:
+    """Seconds named by a ``Retry-After`` header, or None if unreadable."""
+    value = value.strip()
+    if _SECONDS.match(value):
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    now = now or datetime.now(UTC)
+    return max(0.0, (when - now).total_seconds())
 
 
 @dataclass(frozen=True)
@@ -49,6 +70,13 @@ class RetryPolicy:
 
     def __post_init__(self) -> None:
         """Validate the fields as the class docstring describes."""
+        if self.attempts < 1:
+            raise ValueError(f"attempts must be at least 1, got {self.attempts}")
+        if self.base_delay < 0 or self.max_delay < 0:
+            raise ValueError("delays must not be negative")
+        if self.base_delay > self.max_delay:
+            raise ValueError(f"base_delay {self.base_delay} exceeds max_delay {self.max_delay}")
+        object.__setattr__(self, "retry_statuses", frozenset(self.retry_statuses))
 
     def should_retry(
         self,
@@ -67,7 +95,11 @@ class RetryPolicy:
         Raises:
             ValueError: If both or neither argument is given.
         """
-        raise NotImplementedError
+        if (response is None) == (error is None):
+            raise ValueError("pass exactly one of response or error")
+        if response is not None:
+            return not response.is_success and response.status_code in self.retry_statuses
+        return isinstance(error, (httpx.TimeoutException, httpx.TransportError))
 
     def delay(
         self,
@@ -97,4 +129,12 @@ class RetryPolicy:
         Raises:
             ValueError: If ``attempt`` is below 1.
         """
-        raise NotImplementedError
+        if attempt < 1:
+            raise ValueError(f"attempt must be at least 1, got {attempt}")
+        if retry_after is not None:
+            seconds = _read_retry_after(retry_after, now)
+            if seconds is not None:
+                return seconds
+        exponent = min(attempt - 1, 1023)
+        ceiling = min(self.max_delay, self.base_delay * 2.0**exponent)
+        return (rng or random).uniform(0.0, ceiling)

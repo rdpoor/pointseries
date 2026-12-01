@@ -19,12 +19,41 @@ output.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import warnings
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
+from importlib.metadata import PackageNotFoundError, distribution
 from typing import Any
 
 import pandas as pd
+
+_TABLE_COLUMNS = (
+    "dataset_id",
+    "site",
+    "variable",
+    "unit",
+    "adapter",
+    "adapter_version",
+    "licence",
+    "commercial_use",
+    "attribution",
+    "synthetic",
+    "raw_files",
+    "first_fetched",
+    "last_fetched",
+    "steps",
+    "digest",
+)
+
+
+def _utc_iso(value: datetime) -> str:
+    """ISO 8601 text of an aware datetime, converted to UTC."""
+    if value.tzinfo is None:
+        raise ValueError(f"datetime {value} has no time zone; manifests store UTC instants")
+    return value.astimezone(UTC).isoformat()
 
 
 class LicenceWarning(UserWarning):
@@ -126,11 +155,41 @@ class Manifest:
         ``created_at`` is left out, so two manifests describing the same
         data and history have the same digest whenever they were written.
         """
-        raise NotImplementedError
+        doc = self._to_doc()
+        doc.pop("created_at")
+        text = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _to_doc(self) -> dict[str, Any]:
+        """The manifest as JSON-friendly Python objects."""
+        return {
+            "dataset_id": self.dataset_id,
+            "site": self.site,
+            "variable": self.variable,
+            "unit": self.unit,
+            "adapter": self.adapter,
+            "adapter_version": self.adapter_version,
+            "licence": asdict(self.licence),
+            "synthetic": self.synthetic,
+            "raw": [
+                {
+                    "key": r.key,
+                    "sha256": r.sha256,
+                    "request": r.request,
+                    "fetched_at": _utc_iso(r.fetched_at),
+                    "vintage": r.vintage.isoformat() if r.vintage else None,
+                }
+                for r in self.raw
+            ],
+            "steps": [asdict(st) for st in self.steps],
+            "parents": list(self.parents),
+            "pointseries_version": self.pointseries_version,
+            "created_at": _utc_iso(self.created_at) if self.created_at else None,
+        }
 
     def to_json(self) -> str:
         """Serialize to JSON. Datetimes become ISO 8601 strings in UTC."""
-        raise NotImplementedError
+        return json.dumps(self._to_doc(), indent=2, ensure_ascii=False)
 
     @classmethod
     def from_json(cls, text: str) -> Manifest:
@@ -141,11 +200,44 @@ class Manifest:
         Raises:
             ValueError: If the text is not a manifest.
         """
-        raise NotImplementedError
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"manifest is not valid JSON: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ValueError("manifest JSON must be an object")
+        try:
+            created = doc.get("created_at")
+            return cls(
+                dataset_id=doc["dataset_id"],
+                site=doc["site"],
+                variable=doc["variable"],
+                unit=doc["unit"],
+                adapter=doc["adapter"],
+                adapter_version=doc["adapter_version"],
+                licence=Licence(**doc["licence"]),
+                synthetic=bool(doc.get("synthetic", False)),
+                raw=tuple(
+                    RawRef(
+                        key=r["key"],
+                        sha256=r["sha256"],
+                        request=r["request"],
+                        fetched_at=datetime.fromisoformat(r["fetched_at"]),
+                        vintage=date.fromisoformat(r["vintage"]) if r.get("vintage") else None,
+                    )
+                    for r in doc.get("raw", [])
+                ),
+                steps=tuple(Step(**st) for st in doc.get("steps", [])),
+                parents=tuple(doc.get("parents", [])),
+                pointseries_version=doc.get("pointseries_version", ""),
+                created_at=datetime.fromisoformat(created) if created else None,
+            )
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"manifest JSON is missing or has a malformed field: {exc!r}") from exc
 
     def with_step(self, step: Step) -> Manifest:
         """Return a copy with ``step`` appended to ``steps``."""
-        raise NotImplementedError
+        return replace(self, steps=(*self.steps, step))
 
     def merge_raw(self, other: Manifest) -> Manifest:
         """Return a copy whose ``raw`` adds the raw files of ``other``.
@@ -158,7 +250,17 @@ class Manifest:
             ValueError: If ``other`` describes a different series (dataset,
                 site, variable), adapter or unit.
         """
-        raise NotImplementedError
+        fields = ("dataset_id", "site", "variable", "adapter", "unit")
+        differ = [f for f in fields if getattr(self, f) != getattr(other, f)]
+        if differ:
+            raise ValueError(
+                "cannot merge raw files of a different series: "
+                + ", ".join(f"{f} {getattr(self, f)!r} vs {getattr(other, f)!r}" for f in differ)
+            )
+        by_key: dict[str, RawRef] = {}
+        for ref in (*self.raw, *other.raw):
+            by_key.setdefault(ref.key, ref)
+        return replace(self, raw=tuple(sorted(by_key.values(), key=lambda r: r.fetched_at)))
 
 
 def derive(
@@ -175,14 +277,39 @@ def derive(
     The result has ``adapter="derived"``, ``parents`` set to the parents'
     digests in the order given, ``steps=(step,)``, and ``synthetic`` true if
     any parent is synthetic. Its licence is the most restrictive of the
-    parents': ``commercial_use`` only if every parent allows it, ``name``
-    and ``attribution`` joined with ``"; "`` from the distinct values in
-    first-seen order.
+    parents': ``commercial_use`` only if every parent allows it, ``name``,
+    ``url`` and ``attribution`` joined with ``"; "`` from the distinct
+    values in first-seen order. ``adapter_version`` and
+    ``pointseries_version`` are ``framework_revision()``, and
+    ``created_at`` is now.
 
     Raises:
         ValueError: If ``parents`` is empty.
     """
-    raise NotImplementedError
+    parents = list(parents)
+    if not parents:
+        raise ValueError("derive() needs at least one parent manifest")
+    licences = [p.licence for p in parents]
+    licence = Licence(
+        name="; ".join(dict.fromkeys(lic.name for lic in licences)),
+        url="; ".join(dict.fromkeys(lic.url for lic in licences)),
+        attribution="; ".join(dict.fromkeys(lic.attribution for lic in licences)),
+        commercial_use=all(lic.commercial_use for lic in licences),
+    )
+    return Manifest(
+        dataset_id=dataset_id,
+        site=site,
+        variable=variable,
+        unit=unit,
+        adapter="derived",
+        adapter_version=framework_revision(),
+        licence=licence,
+        synthetic=any(p.synthetic for p in parents),
+        steps=(step,),
+        parents=tuple(p.digest() for p in parents),
+        pointseries_version=framework_revision(),
+        created_at=datetime.now(UTC),
+    )
 
 
 def check_licences(manifests: Iterable[Manifest], *, commercial: bool) -> list[str]:
@@ -193,7 +320,18 @@ def check_licences(manifests: Iterable[Manifest], *, commercial: bool) -> list[s
     text names the dataset, site, variable and licence. For a
     non-commercial run, warns about nothing and returns an empty list.
     """
-    raise NotImplementedError
+    if not commercial:
+        return []
+    texts = []
+    for m in manifests:
+        if not m.licence.commercial_use:
+            text = (
+                f"{m.dataset_id}/{m.site}/{m.variable} is under {m.licence.name} "
+                f"({m.licence.url}), which does not allow commercial use"
+            )
+            warnings.warn(text, LicenceWarning, stacklevel=2)
+            texts.append(text)
+    return texts
 
 
 def attributions(manifests: Iterable[Manifest]) -> list[str]:
@@ -201,7 +339,7 @@ def attributions(manifests: Iterable[Manifest]) -> list[str]:
 
     Ready to paste under a figure.
     """
-    raise NotImplementedError
+    return list(dict.fromkeys(m.licence.attribution for m in manifests))
 
 
 def provenance_table(manifests: Iterable[Manifest]) -> pd.DataFrame:
@@ -214,7 +352,29 @@ def provenance_table(manifests: Iterable[Manifest]) -> pd.DataFrame:
     ``steps`` (step names joined with ``" > "``), ``digest`` (first 12 hex
     characters). Rows keep the order given.
     """
-    raise NotImplementedError
+    records = []
+    for m in manifests:
+        fetched = [pd.Timestamp(r.fetched_at).tz_convert("UTC") for r in m.raw]
+        records.append(
+            {
+                "dataset_id": m.dataset_id,
+                "site": m.site,
+                "variable": m.variable,
+                "unit": m.unit,
+                "adapter": m.adapter,
+                "adapter_version": m.adapter_version,
+                "licence": m.licence.name,
+                "commercial_use": m.licence.commercial_use,
+                "attribution": m.licence.attribution,
+                "synthetic": m.synthetic,
+                "raw_files": len(m.raw),
+                "first_fetched": min(fetched) if fetched else pd.NaT,
+                "last_fetched": max(fetched) if fetched else pd.NaT,
+                "steps": " > ".join(st.name for st in m.steps),
+                "digest": m.digest()[:12],
+            }
+        )
+    return pd.DataFrame.from_records(records, columns=list(_TABLE_COLUMNS))
 
 
 def framework_revision() -> str:
@@ -222,6 +382,19 @@ def framework_revision() -> str:
 
     ``"0.1.0"`` for a plain install; ``"0.1.0+g1a2b3c4"`` (seven-character
     commit) when the package was installed from a git checkout or URL and
-    the commit is recorded in its install metadata.
+    the commit is recorded in its install metadata. ``"0+unknown"`` if the
+    package is imported without being installed.
     """
-    raise NotImplementedError
+    try:
+        dist = distribution("pointseries")
+    except PackageNotFoundError:
+        return "0+unknown"
+    revision = dist.version
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+    except json.JSONDecodeError:
+        direct = {}
+    commit = (direct.get("vcs_info") or {}).get("commit_id", "")
+    if commit:
+        revision += f"+g{commit[:7]}"
+    return revision

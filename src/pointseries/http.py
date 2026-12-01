@@ -17,12 +17,30 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError, version
+from urllib.parse import urlencode
 
 import httpx
 
-from pointseries.ratelimit import RateLimiter
+from pointseries.ratelimit import RateLimiter, WaitTooLong
 from pointseries.retry import RetryPolicy
+
+
+def _user_agent() -> str:
+    try:
+        return f"pointseries/{version('pointseries')}"
+    except PackageNotFoundError:
+        return "pointseries/0+unknown"
+
+
+def _masked_url(url: str, params: Mapping[str, str], secret_params: Mapping[str, str]) -> str:
+    """The URL with its query, secret values replaced by ``***``."""
+    pairs = [(k, str(v)) for k, v in params.items()] + [(k, "***") for k in secret_params]
+    if not pairs:
+        return url
+    return f"{url}{'&' if '?' in url else '?'}{urlencode(pairs, safe='*,:')}"
 
 
 class FetchError(RuntimeError):
@@ -40,7 +58,11 @@ class FetchError(RuntimeError):
     """
 
     def __init__(self, url: str, status: int | None, attempts: int, reason: str) -> None:
-        raise NotImplementedError
+        self.url = url
+        self.status = status
+        self.attempts = attempts
+        self.reason = reason
+        super().__init__(f"GET {url} failed after {attempts} attempt(s): {reason}")
 
 
 @dataclass(frozen=True)
@@ -76,7 +98,13 @@ class HttpClient:
 
         Every request sends ``User-Agent: pointseries/<version>``.
         """
-        raise NotImplementedError
+        self._sleep = sleep
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(timeout),
+            transport=transport,
+            headers={"User-Agent": _user_agent()},
+            follow_redirects=True,
+        )
 
     def get(
         self,
@@ -92,7 +120,8 @@ class HttpClient:
 
         Before every try, retries included, takes ``cost`` units from
         ``limiter``, because the server counts retries too. A 2xx response
-        returns its body. Any other outcome goes to ``policy`` (default:
+        returns its body; redirects are followed first. Any other outcome
+        goes to ``policy`` (default:
         ``RetryPolicy()``): a retryable failure waits ``policy.delay`` and
         tries again, up to ``policy.attempts`` tries in all.
 
@@ -103,7 +132,39 @@ class HttpClient:
                 call wait longer than its ``max_wait``. Not wrapped, so the
                 caller can tell "out of allowance" from "server failed".
         """
-        raise NotImplementedError
+        params = dict(params or {})
+        secret_params = dict(secret_params or {})
+        policy = policy or RetryPolicy()
+        shown = _masked_url(url, params, secret_params)
+        query = {**params, **secret_params}
+        status: int | None = None
+        last = ""
+        for attempt in range(1, policy.attempts + 1):
+            if limiter is not None:
+                limiter.acquire(cost)
+            retry_after = None
+            try:
+                response = self._client.get(url, params=query)
+            except httpx.HTTPError as exc:
+                status, last = None, type(exc).__name__
+                if not policy.should_retry(error=exc):
+                    raise FetchError(shown, None, attempt, last) from None
+            else:
+                if response.is_success:
+                    return response.content
+                status, last = response.status_code, f"HTTP {response.status_code}"
+                if not policy.should_retry(response=response):
+                    raise FetchError(shown, status, attempt, last)
+                retry_after = response.headers.get("Retry-After")
+            if attempt == policy.attempts:
+                break
+            wait = policy.delay(attempt, retry_after=retry_after)
+            if wait > policy.max_delay:
+                raise FetchError(
+                    shown, status, attempt, f"Retry-After {wait:g}s exceeds max_delay {policy.max_delay:g}s"
+                )
+            self._sleep(wait)
+        raise FetchError(shown, status, policy.attempts, f"{policy.attempts} attempts exhausted (last: {last})")
 
     def get_many(self, calls: Sequence[Call], *, max_workers: int = 4) -> list[bytes | Exception]:
         """Run several GETs on a small thread pool.
@@ -115,16 +176,35 @@ class HttpClient:
         Raises:
             ValueError: If ``max_workers`` is below 1.
         """
-        raise NotImplementedError
+        if max_workers < 1:
+            raise ValueError(f"max_workers must be at least 1, got {max_workers}")
+
+        def run(call: Call) -> bytes | Exception:
+            try:
+                return self.get(
+                    call.url,
+                    params=call.params,
+                    secret_params=call.secret_params,
+                    limiter=call.limiter,
+                    policy=call.policy,
+                    cost=call.cost,
+                )
+            except (FetchError, WaitTooLong) as exc:
+                return exc
+
+        if not calls:
+            return []
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            return list(pool.map(run, calls))
 
     def close(self) -> None:
         """Close the connection pool. Safe to call twice."""
-        raise NotImplementedError
+        self._client.close()
 
     def __enter__(self) -> HttpClient:
         """Return the client itself, for ``with HttpClient() as http:``."""
-        raise NotImplementedError
+        return self
 
     def __exit__(self, *exc: object) -> None:
         """Close the client on leaving the ``with`` block."""
-        raise NotImplementedError
+        self.close()

@@ -29,11 +29,32 @@ Layout under ``root``::
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
+import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+
+_SOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write ``data`` to a temporary file beside ``path``, then rename it into place."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 class CacheError(RuntimeError):
@@ -64,7 +85,9 @@ def request_key(source: str, request: Mapping[str, Any], vintage: date | None = 
         TypeError: If ``request`` holds a value JSON cannot represent
             (strings, numbers, booleans, ``None``, lists and dicts only).
     """
-    raise NotImplementedError
+    doc = {"source": source, "request": request, "vintage": vintage.isoformat() if vintage else None}
+    text = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -93,15 +116,43 @@ class RawRecord:
 
 
 class RawCache:
-    """Write-once store of response bytes under ``root/raw``."""
+    """Write-once store of response bytes under ``root/raw``.
+
+    A source name becomes a directory, so it must start with a letter or
+    digit and hold only letters, digits, ``_``, ``.`` and ``-``; any other
+    name raises ``ValueError``.
+    """
 
     def __init__(self, root: str | Path) -> None:
         """Use ``root`` as the cache directory, creating it if needed."""
-        raise NotImplementedError
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _paths(self, source: str, key: str) -> tuple[Path, Path]:
+        """Data and sidecar paths for a key."""
+        if not isinstance(source, str) or not _SOURCE.match(source):
+            raise ValueError(f"invalid source name {source!r} for the raw cache")
+        base = self.root / "raw" / source / key[:2]
+        return base / f"{key}.bin", base / f"{key}.json"
+
+    def _load(self, data_path: Path, side_path: Path) -> RawRecord:
+        """Read a sidecar into a record."""
+        doc = json.loads(side_path.read_text(encoding="utf-8"))
+        return RawRecord(
+            key=doc["key"],
+            source=doc["source"],
+            request=doc["request"],
+            vintage=date.fromisoformat(doc["vintage"]) if doc.get("vintage") else None,
+            fetched_at=datetime.fromisoformat(doc["fetched_at"]),
+            sha256=doc["sha256"],
+            size=int(doc["size"]),
+            path=data_path,
+        )
 
     def has(self, source: str, request: Mapping[str, Any], vintage: date | None = None) -> bool:
         """True if both the bytes and their sidecar are present."""
-        raise NotImplementedError
+        data_path, side_path = self._paths(source, request_key(source, request, vintage))
+        return data_path.is_file() and side_path.is_file()
 
     def put(
         self,
@@ -127,7 +178,48 @@ class RawCache:
                 key.
             ValueError: If ``fetched_at`` is naive.
         """
-        raise NotImplementedError
+        if fetched_at is None:
+            fetched_at = datetime.now(UTC)
+        elif fetched_at.tzinfo is None:
+            raise ValueError(f"fetched_at {fetched_at} has no time zone")
+        fetched_at = fetched_at.astimezone(UTC)
+        key = request_key(source, request, vintage)
+        data_path, side_path = self._paths(source, key)
+        digest = hashlib.sha256(data).hexdigest()
+        if data_path.is_file() and side_path.is_file():
+            existing = self._load(data_path, side_path)
+            if existing.sha256 == digest:
+                return existing
+            raise CacheConflict(
+                f"{source}: different bytes already cached under key {key} "
+                f"(stored sha256 {existing.sha256[:12]}, new {digest[:12]})"
+            )
+        data_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(data_path, data)
+        if hashlib.sha256(data_path.read_bytes()).hexdigest() != digest:
+            data_path.unlink(missing_ok=True)
+            raise CacheCorrupt(f"{source}: bytes written for key {key} do not match their hash")
+        record = RawRecord(
+            key=key,
+            source=source,
+            request=json.loads(json.dumps(dict(request))),
+            vintage=vintage,
+            fetched_at=fetched_at,
+            sha256=digest,
+            size=len(data),
+            path=data_path,
+        )
+        sidecar = {
+            "key": key,
+            "source": source,
+            "request": record.request,
+            "vintage": vintage.isoformat() if vintage else None,
+            "fetched_at": fetched_at.isoformat(),
+            "sha256": digest,
+            "size": len(data),
+        }
+        _write_atomic(side_path, json.dumps(sidecar, indent=2, ensure_ascii=False).encode("utf-8"))
+        return record
 
     def get(self, source: str, request: Mapping[str, Any], vintage: date | None = None) -> bytes:
         """Return the stored bytes after checking them against their hash.
@@ -136,7 +228,11 @@ class RawCache:
             CacheMiss: If nothing is stored for this request.
             CacheCorrupt: If the bytes no longer match the recorded SHA-256.
         """
-        raise NotImplementedError
+        record = self.record(source, request, vintage)
+        data = record.path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != record.sha256:
+            raise CacheCorrupt(f"{source}: cached bytes at {record.path} no longer match their SHA-256")
+        return data
 
     def record(self, source: str, request: Mapping[str, Any], vintage: date | None = None) -> RawRecord:
         """Return the sidecar record for this request.
@@ -144,7 +240,11 @@ class RawCache:
         Raises:
             CacheMiss: If nothing is stored for this request.
         """
-        raise NotImplementedError
+        key = request_key(source, request, vintage)
+        data_path, side_path = self._paths(source, key)
+        if not (data_path.is_file() and side_path.is_file()):
+            raise CacheMiss(f"{source}: nothing cached for key {key}")
+        return self._load(data_path, side_path)
 
     def records(self, source: str | None = None) -> Iterator[RawRecord]:
         """Yield every complete record, or only those for ``source``.
@@ -152,4 +252,15 @@ class RawCache:
         Order is by source, then key. Data files without a sidecar are
         skipped.
         """
-        raise NotImplementedError
+        raw = self.root / "raw"
+        if not raw.is_dir():
+            return
+        sources = [source] if source is not None else sorted(p.name for p in raw.iterdir() if p.is_dir())
+        for name in sources:
+            base = raw / name
+            if not base.is_dir():
+                continue
+            for data_path in sorted(base.glob("*/*.bin"), key=lambda p: p.stem):
+                side_path = data_path.with_suffix(".json")
+                if side_path.is_file():
+                    yield self._load(data_path, side_path)
